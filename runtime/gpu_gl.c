@@ -3080,7 +3080,22 @@ static void screen_quad(GLuint tex, const float* xf, int tw, int th){
   rec_capture(tex,xf,tw,th); shot8_capture(tex,xf,tw,th); glUseProgram(g_blit_prog); glBindFramebuffer(GL_FRAMEBUFFER,0); glBindTexture(GL_TEXTURE_2D,tex);
   glTexParameteri(GL_TEXTURE_2D,0x8A48,0x8A49); }   /* restore DECODE for when the game samples it */
 
-static void screen_swap(void){ TM(TM_SWAP,backend_gl_swap()); state_dirty(); g_pipe_on=0; mb_reset(); }
+static void screen_swap(void){
+#ifdef _WIN32
+  if(swr_fps_enabled()){
+    int w,h,r[64][5]; backend_window_size(&w,&h);
+    int n=fps_overlay_rects(w,h,r,64);
+    static const GLfloat colors[2][4]={{0,0,0,1},{1,0.92f,0.2f,1}};
+    glEnable(GL_SCISSOR_TEST);
+    for(int i=0;i<n;i++){
+      glScissorIndexed(0,r[i][0],h-r[i][1]-r[i][3],r[i][2],r[i][3]);
+      glClearBufferfv(GL_COLOR,0,colors[r[i][4]]);
+    }
+    glDisable(GL_SCISSOR_TEST);
+  }
+#endif
+  TM(TM_SWAP,backend_gl_swap()); state_dirty(); g_pipe_on=0; mb_reset();
+}
 
 /* ============================================================ LSFG frame gen (user's own Lossless.dll) */
 extern int lsfg_init(void); extern int lsfg_ready(void); extern int lsfg_context(u32,u32); extern GLuint lsfg_in_tex(void); extern void lsfg_reset(void); extern int lsfg_process(int, GLuint*);

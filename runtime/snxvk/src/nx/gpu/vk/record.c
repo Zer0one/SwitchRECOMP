@@ -252,6 +252,8 @@ static VkResult present_run(const Present* x) {
     if(r==VK_SUCCESS || r==VK_SUBOPTIMAL_KHR){
         static u64 t, n, worst, prev, last_sh, last_pipe;
         u64 now=plat_ns();
+        extern void swr_fps_present(u64);
+        swr_fps_present(now);
         if(t){
             n++;
             if(now-prev>worst) worst=now-prev;

@@ -2,7 +2,7 @@
    Licensed under the GNU Affero General Public License v3.0, see LICENSE.txt and NOTICE.txt.
    Forks and derived works have to keep the credit to SwitchRecomp by MZ Labs and the startup screen. */
 /* win32 backend: window, WGL, keyboard, XInput.
-   F1 help  F3 screenshot  F4 fps limit  F11 fullscreen  Esc quit */
+   F1 help  F2 FPS counter  F3 screenshot  F4 fps limit  F11 fullscreen  Esc quit */
 #include "rt.h"
 #include "audio.h"
 #include <windows.h>
@@ -133,7 +133,7 @@ static const char* const cw_keys[][2]={
   {"D-Pad","Arrows"}, {"Left stick","W A S D"}, {"Right stick","I J K L (or the mouse)"}, {"A  B  X  Y","X/Space  Z  C  V"},
   {"L  R  ZL  ZR","Q  E  1  3"}, {"+  -","Enter  Backspace"}, {"Controller","Xbox (XInput) pad"}};
 static const char* const cw_fkeys[][2]={
-  {"F1","This page"}, {"F3","Screenshot"}, {"F4","FPS limit on/off"}, {"F5","Diagnostic trace"},
+  {"F1","This page"}, {"F2","FPS counter on/off"}, {"F3","Screenshot"}, {"F4","FPS limit on/off"}, {"F5","Diagnostic trace"},
   {"F7","Record video"}, {"F8","Full resolution capture"}, {"F11","Fullscreen"}, {"Esc","Quit the game"}};
 static int cw_sel;
 /* the renderer row: picked here, used from the next start (the game restarts when the page closes) */
@@ -188,7 +188,7 @@ static void cw_paint(HWND h){
   cw_text(dc,fs,"KEYBOARD",64,ky,300,24,DT_LEFT,dim); cw_text(dc,fs,"KEYS",410,ky,300,24,DT_LEFT,dim);
   for(int i=0;i<7;i++){ int y=ky+28+i*28;
     cw_text(dc,fs,cw_keys[i][0],64,y,120,28,DT_LEFT,text); cw_text(dc,fs,cw_keys[i][1],170,y,220,28,DT_LEFT,accent); }
-  for(int i=0;i<8;i++){ int y=ky+28+i*28;
+  for(int i=0;i<(int)(sizeof cw_fkeys/sizeof cw_fkeys[0]);i++){ int y=ky+28+i*27;
     cw_text(dc,fs,cw_fkeys[i][0],410,y,50,28,DT_LEFT,accent); cw_text(dc,fs,cw_fkeys[i][1],460,y,260,28,DT_LEFT,text); }
   cw_rect(dc,30,CW_H-60,CW_W-60,1,text);
   int x=cw_hint(dc,fk,fb,CW_W-40,CW_H-30,"A","Change");
@@ -264,10 +264,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l){
   case WM_KEYDOWN:
     /* a held key auto repeats (bit 30), the one shot actions below only fire on the first press or holding F7
        would start and stop the recording every frame */
-    if((l&(1<<30)) && (w==VK_ESCAPE||w==VK_F1||w==VK_F3||w==VK_F4||w==VK_F5||w==VK_F7||w==VK_F8||w==VK_F11)) return 0;
+    if((l&(1<<30)) && (w==VK_ESCAPE||w==VK_F1||w==VK_F2||w==VK_F3||w==VK_F4||w==VK_F5||w==VK_F7||w==VK_F8||w==VK_F11)) return 0;
     if(w==VK_ESCAPE){ g_quit=1; return 0; }
     if(w==VK_F11){ set_fullscreen(!g_fullscreen); return 0; }
     if(w==VK_F1){ show_controls(); return 0; }
+    if(w==VK_F2){ extern void swr_toggle_fps(void); swr_toggle_fps(); return 0; }
     if(w==VK_F3){ g_shot_req=1; return 0; }
     if(w==VK_F7){ g_rec_toggle=1; return 0; }
     if(w==VK_F8){ extern volatile int g_shot8_req; g_shot8_req=1; return 0; }
@@ -371,7 +372,7 @@ void* backend_gl_proc(const char* n){
   if(!p || p==(void*)1 || p==(void*)2 || p==(void*)3 || p==(void*)-1){ static HMODULE gl; if(!gl) gl=LoadLibraryA("opengl32.dll"); p=(void*)GetProcAddress(gl,n); }
   return p; }
 
-void backend_gl_swap(void){ SwapBuffers(g_hdc); }
+void backend_gl_swap(void){ if(SwapBuffers(g_hdc)) swr_fps_present(plat_ns()); }
 
 /* each compile thread takes the next shared context */
 int backend_gl_worker_current(void){ int k=__atomic_fetch_add(&g_wnext,1,__ATOMIC_ACQ_REL); return k<3 && g_wctx[k] && wglMakeCurrent(g_hdc,g_wctx[k]); }

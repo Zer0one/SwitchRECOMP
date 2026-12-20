@@ -16,15 +16,15 @@ extern int g_opt_hdr, g_opt_hdr_paper, g_opt_hdr_peak, g_opt_aa, g_opt_sharp;   
 extern int backend_hdr_peak_nits(void);                  /* the display's peak, 0 if unknown */
 
 int vk_hdr_wanted(void) { return g_opt_hdr && g_vk_hdr_ext; }
-extern int g_opt_show_fps;                               /* FPS counter (main.c fps_overlay_rects) */
+extern int swr_fps_enabled(void);                         /* FPS counter (main.c fps_overlay_rects) */
 extern int fps_overlay_rects(int W, int H, int (*r)[5], int max);
 extern volatile int g_skip_prompt;   /* SWR: "Hold (-) to skip" (main.c skip_hold_filter) */
 extern volatile float g_skip_hold;
 extern u64 plat_ns(void);
 extern int skip_prompt_rgba(u8** px, int* w, int* h, int* tw);   /* gpu_gl.c: the prompt in the game's font */
 static float g_ovl_alpha;
-/* the present pass runs for HDR output, anti-aliasing, the FPS counter or the skip prompt (renderer.c show) */
-int vk_present_pass_wanted(void) { return g_vk_sc_hdr || g_opt_aa || g_opt_sharp > 0 || g_opt_show_fps || g_skip_prompt || g_ovl_alpha > 0; }
+/* the present pass runs for HDR output, anti-aliasing, sharpening or the skip prompt (renderer.c show) */
+int vk_present_pass_wanted(void) { return g_vk_sc_hdr || g_opt_aa || g_opt_sharp > 0 || g_skip_prompt || g_ovl_alpha > 0; }
 
 static VkImage g_mid;
 static VmaAllocation g_mid_mem;
@@ -243,6 +243,59 @@ VkImage vk_hdr_mid(int srgb) {
     return g_mid;
 }
 
+static void draw_fps(VkCommandBuffer cb) {
+    { /* SWR: the FPS counter as cleared rectangles over the picture, in the swapchain's encoding */
+        int r[64][5];
+        int n = fps_overlay_rects((int)g_vk.sc_extent.width, (int)g_vk.sc_extent.height, r, 64);
+        for (int i = 0; i < n; i++) {
+            VkClearAttachment ca = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {{{0, 0, 0, 1}}}};
+            if (r[i][4]) {
+                float y[3] = {1.0f, 0.92f, 0.2f};
+                if (g_vk_sc_hdr == 1) { y[0] = 2.5f; y[1] = 2.2f; y[2] = 0.3f; }        /* scRGB: 1.0 = 80 nits */
+                else if (g_vk_sc_hdr == 2) { y[0] = 0.58f; y[1] = 0.56f; y[2] = 0.35f; } /* PQ code values, ~200 nits */
+                else if (g_vk.sc_srgb) { y[1] = 0.83f; y[2] = 0.033f; }                  /* linear for an sRGB view */
+                ca.clearValue.color.float32[0] = y[0]; ca.clearValue.color.float32[1] = y[1]; ca.clearValue.color.float32[2] = y[2];
+            }
+            int x0 = r[i][0] < 0 ? 0 : r[i][0], y0 = r[i][1] < 0 ? 0 : r[i][1];
+            int x1 = r[i][0] + r[i][2], y1 = r[i][1] + r[i][3];
+            if (x1 > (int)g_vk.sc_extent.width) x1 = (int)g_vk.sc_extent.width;
+            if (y1 > (int)g_vk.sc_extent.height) y1 = (int)g_vk.sc_extent.height;
+            if (x1 <= x0 || y1 <= y0) continue;
+            VkClearRect cr = {{{x0, y0}, {(u32)(x1 - x0), (u32)(y1 - y0)}}, 0, 1};
+            rec_CmdClearAttachments(cb, 1, &ca, 1, &cr);
+        }
+    }
+}
+
+/* The SDR path already blitted the final image. Load it in place instead of
+   paying for an intermediate image and full-screen post-processing pass. */
+int vk_fps_overlay(VkCommandBuffer cb, VkImage sc) {
+    if (!swr_fps_enabled()) return 0;
+    VkImageView view = sc_view(sc);
+    if (!view) return 0;
+    vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+               VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo at = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                    .imageView = view,
+                                    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                          .renderArea = {{0, 0}, g_vk.sc_extent},
+                          .layerCount = 1,
+                          .colorAttachmentCount = 1,
+                          .pColorAttachments = &at};
+    rec_CmdBeginRendering(cb, &ri);
+    draw_fps(cb);
+    rec_CmdEndRendering(cb);
+    vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    return 1;
+}
+
 /* the SDR image (left in TRANSFER_DST, drawn) onto the swapchain image, which ends in PRESENT_SRC */
 void vk_hdr_resolve(VkCommandBuffer cb, VkImage sc) {
     /* SWR: these go through the recording thread's ring (rec_Cmd*, record.c) like the rest of the frame, in order
@@ -288,7 +341,7 @@ void vk_hdr_resolve(VkCommandBuffer cb, VkImage sc) {
         g_ovl_alpha += (want - g_ovl_alpha) * step; if (g_ovl_alpha < 0.01f && !g_skip_prompt) g_ovl_alpha = 0;
         if (g_ovl_state == 2 && g_ovl_tw > 0 && g_ovl_alpha > 0) {
             float k = (float)g_vk.sc_extent.height / 1080.0f; if (k < 0.5f) k = 0.5f;
-            float x = 48 * k, y = (g_opt_show_fps ? 96 : 44) * k;
+            float x = 48 * k, y = (swr_fps_enabled() ? 96 : 44) * k;
             pc.ox = x - 2 * k; pc.oy = y - 4 * k; pc.ow = g_ovl_w * k; pc.oh = g_ovl_h * k; pc.oa = g_ovl_alpha;
             pc.hold = g_skip_hold; pc.bx = x; pc.by = y + 42 * k; pc.bw = g_ovl_tw * k; pc.bh = 4 * k;
         }
@@ -312,27 +365,7 @@ void vk_hdr_resolve(VkCommandBuffer cb, VkImage sc) {
     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &g_set, 0, NULL);
     rec_CmdPushConstants(cb, g_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
     rec_CmdDraw(cb, 3, 1, 0, 0);
-    { /* SWR: the FPS counter as cleared rectangles over the picture, in the swapchain's encoding */
-        int r[64][5];
-        int n = fps_overlay_rects((int)g_vk.sc_extent.width, (int)g_vk.sc_extent.height, r, 64);
-        for (int i = 0; i < n; i++) {
-            VkClearAttachment ca = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {{{0, 0, 0, 1}}}};
-            if (r[i][4]) {
-                float y[3] = {1.0f, 0.92f, 0.2f};
-                if (g_vk_sc_hdr == 1) { y[0] = 2.5f; y[1] = 2.2f; y[2] = 0.3f; }        /* scRGB: 1.0 = 80 nits */
-                else if (g_vk_sc_hdr == 2) { y[0] = 0.58f; y[1] = 0.56f; y[2] = 0.35f; } /* PQ code values, ~200 nits */
-                else if (g_vk.sc_srgb) { y[1] = 0.83f; y[2] = 0.033f; }                  /* linear for an sRGB view */
-                ca.clearValue.color.float32[0] = y[0]; ca.clearValue.color.float32[1] = y[1]; ca.clearValue.color.float32[2] = y[2];
-            }
-            int x0 = r[i][0] < 0 ? 0 : r[i][0], y0 = r[i][1] < 0 ? 0 : r[i][1];
-            int x1 = r[i][0] + r[i][2], y1 = r[i][1] + r[i][3];
-            if (x1 > (int)g_vk.sc_extent.width) x1 = (int)g_vk.sc_extent.width;
-            if (y1 > (int)g_vk.sc_extent.height) y1 = (int)g_vk.sc_extent.height;
-            if (x1 <= x0 || y1 <= y0) continue;
-            VkClearRect cr = {{{x0, y0}, {(u32)(x1 - x0), (u32)(y1 - y0)}}, 0, 1};
-            rec_CmdClearAttachments(cb, 1, &ca, 1, &cr);
-        }
-    }
+    draw_fps(cb);
     rec_CmdEndRendering(cb);
     vk_render_forget_state(); /* its pipeline and state, not a draw's: the next draw sets all again */
     vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,

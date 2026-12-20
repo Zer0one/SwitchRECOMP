@@ -47,6 +47,9 @@ static inline void plat_backoff(u32* n){ u32 k=(*n)++; if(k<64){
   __builtin_ia32_pause();
 #endif
   } else if(k<96) plat_yield(); else plat_sleep_ns(100000); }
+int swr_fps_enabled(void);
+void swr_fps_present(u64 now);
+int fps_overlay_rects(int w, int h, int (*r)[5], int max);
 u64  plat_ns(void);                  /* monotonic */
 u64  plat_thread_cpu_ns(void);        /* cpu time, this thread */
 u64  plat_process_cpu_ns(void);       /* cpu time, whole process */

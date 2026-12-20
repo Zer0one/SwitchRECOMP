@@ -436,12 +436,13 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                 int safe[4] = {(int)cx, (int)cy, (int)cw, (int)ch};
                 vk_ui_draw(cb, sc, safe);
             }
+            int vk_fps_overlay(VkCommandBuffer cb, VkImage sc);
             if (sc != sc_out) {
                 void vk_hdr_resolve(VkCommandBuffer cb, VkImage sc);
                 PH(7);
                 vk_hdr_resolve(cb, sc_out); /* SWR: the SDR image to the HDR swapchain image, left in PRESENT_SRC */
                 PH(8);
-            } else
+            } else if (!vk_fps_overlay(cb, sc))
                 vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT,
                            VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);

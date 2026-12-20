@@ -2,6 +2,10 @@
 
 SwitchRecomp by MZ Labs. Based on [v190](https://github.com/SwitchRECOMP-Dev/SwitchRECOMP/releases/tag/v190), including its vendored ScarletNX renderer. Frontend path options, the OpenGL import and Windows Opus compatibility shim come from the [edremix portable release 1.2.8](https://github.com/edremix/Art-of-Balance-Switch-PC-Port-by-edremix/releases/tag/v1.2.8). Preserve LICENSE.txt, NOTICE.txt, the startup screen and the notices in runtime/snxvk.
 
+## FPS Counter
+
+Press F2 to toggle the top-right counter or set `show_fps=1` under Display. It defaults to off. F4 controls the frame limit independently. The counter shows successful OpenGL swaps or Vulkan presentations per second, rounded over the last sampling interval (at least one second). It includes stalls and any generated frames. It does not measure monitor refresh or guest simulation speed.
+
 ## Cross-Compile From macOS
 
 Use LLVM-MinGW 23.1.8 UCRT with its bin directory first on PATH, native C compiler tools, Python 3 and glslang. Run from a clean checkout. Use the Windows archive of SwitchRecomp v190 for its Opus library. No game files are required to build the runtime.

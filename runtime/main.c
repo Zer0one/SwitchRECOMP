@@ -13,6 +13,61 @@ const char* g_runtime_version=SWR_RUNTIME_VERSION;
 #include "rt.h"
 #include "audio.h"
 #include <sys/stat.h>
+/* The presentation worker is the sole timekeeper. The UI controls visibility and
+   the rendering thread reads the latest completed interval without waiting. */
+static int show_fps, measured_fps=-1;
+int swr_fps_enabled(void){ return __atomic_load_n(&show_fps,__ATOMIC_RELAXED); }
+static void set_show_fps(int on){ __atomic_store_n(&show_fps,on,__ATOMIC_RELAXED); }
+void swr_fps_present(u64 now){
+  static u64 start,frames;
+  if(!swr_fps_enabled()){
+    if(start){ start=0; __atomic_store_n(&measured_fps,-1,__ATOMIC_RELAXED); }
+    return;
+  }
+  if(!start){ start=now; frames=0; return; }
+  u64 elapsed=now-start;
+  ++frames;
+  if(elapsed>=1000000000ull){
+    int rate=(int)((frames*1000000000ull+elapsed/2)/elapsed);
+    __atomic_store_n(&measured_fps,rate,__ATOMIC_RELAXED);
+    start=now; frames=0;
+  }
+}
+
+/* Shared 3x5 glyphs, horizontal runs in top-left window coordinates. */
+int fps_overlay_rects(int w, int h, int (*r)[5], int max){
+  if(!swr_fps_enabled() || max<1) return 0;
+  static const unsigned char glyph[][5]={
+    {7,5,5,5,7},{2,6,2,2,7},{7,1,7,4,7},{7,1,7,1,7},{5,5,7,1,1},
+    {7,4,7,1,7},{7,4,7,5,7},{7,1,2,2,2},{7,5,7,5,7},{7,5,7,1,7},
+    {7,4,6,4,4},{7,5,7,4,4},{7,4,7,1,7},{0,0,7,0,0}}; /* F P S - */
+  int value=__atomic_load_n(&measured_fps,__ATOMIC_RELAXED);
+  int digits[4], count=0;
+  if(value<0) digits[count++]=13;
+  else do { digits[count++]=value%10; value/=10; } while(value && count<4);
+  int s=(h+120)/240; if(s<1) s=1;
+  int width=(4*count+17)*s, x=w-4*s-width, y=4*s;
+  if(x<0 || h<y+9*s) return 0;
+  r[0][0]=x; r[0][1]=y; r[0][2]=width; r[0][3]=9*s; r[0][4]=0;
+  int n=1;
+  for(int i=0;i<count+3;i++){
+    int g=i<count ? digits[count-1-i] : 10+i-count;
+    int left=x+(2+4*i+(i>=count?2:0))*s;
+    for(int row=0;row<5;row++){
+      int bits=glyph[g][row];
+      for(int col=0;col<3;){
+        if(!(bits & (4>>col))){ ++col; continue; }
+        int first=col++;
+        while(col<3 && (bits & (4>>col))) ++col;
+        if(n==max) return 0;
+        r[n][0]=left+first*s; r[n][1]=y+(2+row)*s;
+        r[n][2]=(col-first)*s; r[n][3]=s; r[n][4]=1; ++n;
+      }
+    }
+  }
+  return n;
+}
+
 static int g_opt_null_trap;   /* null_trap= in the ini */
 
 const SwrModule* g_mod;
@@ -177,6 +232,7 @@ static void ini_apply(const char* k, const char* v){
     else if(!strcmp(k,"audio_slowdown")) g_opt_audio_slowdown=atoi(v)!=0;
     else if(!strcmp(k,"smooth_recording")) g_opt_rec_smooth=atoi(v);
     else if(!strcmp(k,"recording_fps")){ g_opt_rec_fps=atoi(v); if(g_opt_rec_fps<15) g_opt_rec_fps=15; if(g_opt_rec_fps>60) g_opt_rec_fps=60; }
+    else if(!strcmp(k,"show_fps")) set_show_fps(atoi(v)!=0);
     else if(!strcmp(k,"fps_limit")){ g_opt_fps=atoi(v); if(g_opt_fps!=30 && g_opt_fps<60 && g_opt_fps!=0) g_opt_fps=60; }
     else if(!strcmp(k,"resolution")){ g_opt_resf=(float)atof(v); if(g_opt_resf<0.25f) g_opt_resf=0.25f; if(g_opt_resf>4) g_opt_resf=4; }
     else if(!strcmp(k,"shadows")) g_opt_shadows=atoi(v);
@@ -219,6 +275,7 @@ typedef struct { const char* title; const IniOpt* o; } IniSec;
 
 static const IniOpt INI_DISPLAY[]={
   {"docked","0","1 = TV mode (1920x1080 / 1600x900 games), 0 = handheld mode (1280x720)"},
+  {"show_fps","0","Show measured FPS in the upper right (F2)"},
   {"fullscreen","1","1 = start in fullscreen (F11 or Alt+Enter toggles it in game)"},
   {"language","1","Game language: 0 Japanese, 1 English (US), 2 French, 3 German, 4 Italian, 5 Spanish,\n;   6 Chinese, 7 Korean, 8 Dutch, 9 Portuguese, 10 Russian, 11 Taiwanese, 12 English (UK),\n;   13 French (Canada), 14 Spanish (Latin America)"},
   {"keyboard_text","Player","What the on-screen keyboard answers when a game asks for text (names...)"},
@@ -290,7 +347,7 @@ void ini_write(void){
   fprintf(f,";  %s - SwitchRecomp settings\n",g_mod && g_mod->title? g_mod->title : g_exename);
   fprintf(f,";  Edit a value and save: most settings apply live while the game runs\n");
   fprintf(f,";  (docked, language, fullscreen and frame generation apply on restart).\n");
-  fprintf(f,";  Keys in game: F1 help, F3 screenshot, F4 FPS limit, F5 trace,\n");
+  fprintf(f,";  Keys in game: F1 help, F2 FPS counter, F3 screenshot, F4 FPS limit, F5 trace,\n");
   fprintf(f,";  F7 record video, F8 full-res screenshot, F11 fullscreen.\n");
   fprintf(f,"; =====================================================================\n");
   for(int s=0;INI_SECS[s].title;s++){
@@ -301,11 +358,16 @@ void ini_write(void){
   remove(g_ini_path); if(rename(tmp,g_ini_path)) { remove(tmp); return; }
   g_ini_mtime=file_mtime(g_ini_path); }
 
-/* in-game toggles (F4) get persisted */
+/* in-game toggles (F2, F4) get persisted */
 volatile int g_ini_dirty;
 
 void ini_set(const char* k, const char* v){ ini_store(k,v); g_ini_dirty=1; }
 
+void swr_toggle_fps(void){
+  int on=!swr_fps_enabled(); set_show_fps(on);
+  ini_store("show_fps",on?"1":"0");
+  ini_write();
+}
 void ini_open(const char* path){ strncpy(g_ini_path,path,sizeof g_ini_path-1); ini_load(path); ini_write(); }
 
 /* ini edited while running: reload and apply what we can live */
