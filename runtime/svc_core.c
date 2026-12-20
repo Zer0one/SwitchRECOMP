@@ -1002,7 +1002,7 @@ static int nfp_user(SvcObj* o, IpcCtx* c){
       out_copy_h(c,ev_handle(u->ev[k])); return 0; }
     case 19: out32(c,u->init? 1 : 0); return 0;                             /* GetState */
     case 20: out32(c,u->init? u->dev : 6); return 0;                        /* GetDeviceState: 6 = finalized */
-    case 21: out32(c,0); return 0;                                          /* GetNpadId */
+    case 21: out32(c,hid_player_id()); return 0;                             /* GetNpadId */
     case 22: out32(c,0); return 0;                                          /* GetApplicationAreaSize */
   }
   /* mount, tag info, application area: there's never a tag, a real console says "device not found" */

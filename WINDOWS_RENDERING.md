@@ -6,6 +6,19 @@ SwitchRecomp by MZ Labs. Based on [v190](https://github.com/SwitchRECOMP-Dev/Swi
 
 Press F2 to toggle the top-right counter or set `show_fps=1` under Display. It defaults to off. F4 controls the frame limit independently. The counter shows successful OpenGL swaps or Vulkan presentations per second, rounded over the last sampling interval (at least one second). It includes stalls and any generated frames. It does not measure monitor refresh or guest simulation speed.
 
+## Controller Input
+
+The Windows backend combines keyboard input and the first available XInput pad into one player. The HID service selects a single supported controller for that player, preferring Handheld in portable mode and No. 1 in docked mode. When the game only accepts No. 1, the runtime chooses a Pro Controller or paired Joy-Con. Inactive histories advance with disconnected samples. The controller applet returns the selected id.
+
+Previously the same input was delivered on both No. 1 and Handheld. In Art of Balance 1.1 this could join a second player. The pointers were initially superimposed and separated when one grabbed a shape.
+
+To check the HID histories on macOS, compile and run the test below. It exercises player selection, button and stick routing, and ring wraparound. To verify in game, enter Arcade 1.1 and move a shape away from its starting position. A single hand should follow it.
+
+~~~sh
+cc -Iruntime -O2 -Wl,-dead_strip -fsanitize=address,undefined tests/test_hid.c -o /tmp/swr-test-hid
+/tmp/swr-test-hid
+~~~
+
 ## Cross-Compile From macOS
 
 Use LLVM-MinGW 23.1.8 UCRT with its bin directory first on PATH, native C compiler tools, Python 3 and glslang. Run from a clean checkout. Use the Windows archive of SwitchRecomp v190 for its Opus library. No game files are required to build the runtime.

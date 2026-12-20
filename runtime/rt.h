@@ -335,6 +335,7 @@ extern int g_opt_docked, g_opt_lang, g_opt_res, g_opt_fps, g_opt_vsync;
 
 /* ======================================================= hid / vi / nv */
 void hid_update(void);
+u32 hid_player_id(void);
 void vi_init(void);
 void vi_vsync_tick(void);
 void nv_init(void);

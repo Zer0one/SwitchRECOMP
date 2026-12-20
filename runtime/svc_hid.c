@@ -12,7 +12,11 @@ PadState g_pad;
 static u64 g_samp;
 static u32 g_style_supported=0x7F;
 static KEvent* g_style_ev[10];
-static void no1_setup(void);
+/* A single PadState has exactly one owner, even when both ids are accepted. */
+enum { PAD_PRO=1, PAD_HANDHELD=2, PAD_DUAL=4 };
+static u32 g_pad_style;
+static int g_allow_no1=1, g_allow_handheld=1;
+static void pad_setup(void);
 
 static void lifo_push(u8* lifo, u32 esize, const void* state, u32 ssize, u64 samp){
   /* lifo header: unused, buffer_count, tail, count. entries: {u64 sampling_number; state}. the entry's sampling
@@ -29,6 +33,12 @@ static void lifo_push(u8* lifo, u32 esize, const void* state, u32 ssize, u64 sam
 /* npad index: 0..7 = No1..No8, 8 = Handheld (0x20), 9 = Other (0x10) */
 static void npad_setup(u8* base, int idx, u32 style, u32 devtype){
   u8* e=base+HO_HidSharedMemory_npad+idx*HS_HidNpadSharedMemoryEntry;
+  if(!style){
+    memset(e,0,HO_HidNpadInternalState_full_key_lifo);
+    memset(e+HO_HidNpadInternalState_device_type,0,
+           HO_HidNpadInternalState_applet_footer_ui_type+1-HO_HidNpadInternalState_device_type);
+    return;
+  }
   memcpy(e+HO_HidNpadInternalState_style_set,&style,4);
   u32 jam=0; memcpy(e+HO_HidNpadInternalState_joy_assignment_mode,&jam,4);
   u32 col[3]={1,0xFF323232u,0xFF0A0A0A}; memcpy(e+HO_HidNpadInternalState_full_key_color,col,12);
@@ -39,6 +49,10 @@ static void npad_setup(u8* base, int idx, u32 style, u32 devtype){
   u32 bat[3]={4,4,4}; memcpy(e+HO_HidNpadInternalState_battery_level,bat,12);
   u32 fattr=0; memcpy(e+HO_HidNpadInternalState_applet_footer_ui_attribute,&fattr,4);
   u8 ftype= idx==8? 4 : 3; e[HO_HidNpadInternalState_applet_footer_ui_type]=ftype;   /* handheld / pro controller */
+}
+
+u32 hid_player_id(void){
+  return __atomic_load_n(&g_pad_style,__ATOMIC_ACQUIRE)==PAD_HANDHELD ? 0x20 : 0;
 }
 
 void hid_update(void){
@@ -54,16 +68,17 @@ void hid_update(void){
   memcpy(st+HO_HidNpadCommonState_buttons,&btn,8);
   i32 s4[4]={g_pad.lx,g_pad.ly,g_pad.rx,g_pad.ry}; memcpy(st+HO_HidNpadCommonState_analog_stick_l,s4,16);
   u32 attr=1; memcpy(st+HO_HidNpadCommonState_attributes,&attr,4);   /* IsConnected */
-  /* No1 = pro / dual joycon, Handheld = attached */
+  /* Advance inactive histories with disconnected samples. A stale input or
+     IsConnected bit can let a second player join from the same L+R press. */
+  u32 style=__atomic_load_n(&g_pad_style,__ATOMIC_ACQUIRE);
   u8* e0=b+HO_HidSharedMemory_npad;
-  lifo_push(e0+HO_HidNpadInternalState_full_key_lifo,HS_HidNpadCommonStateAtomicStorage,st,0x28,g_samp);
-  lifo_push(e0+HO_HidNpadInternalState_joy_dual_lifo,HS_HidNpadCommonStateAtomicStorage,st,0x28,g_samp);
-  lifo_push(e0+HO_HidNpadInternalState_handheld_lifo,HS_HidNpadCommonStateAtomicStorage,st,0x28,g_samp);
-  u8* eh=b+HO_HidSharedMemory_npad+8*HS_HidNpadSharedMemoryEntry;
-  lifo_push(eh+HO_HidNpadInternalState_handheld_lifo,HS_HidNpadCommonStateAtomicStorage,st,0x28,g_samp);
-  lifo_push(eh+HO_HidNpadInternalState_full_key_lifo,HS_HidNpadCommonStateAtomicStorage,st,0x28,g_samp);
-  /* unused npads still need a sampling number, the SDK looks at it */
-  u8 z[0x28]; memset(z,0,sizeof z); memcpy(z,&g_samp,8);
+  u8* eh=e0+8*HS_HidNpadSharedMemoryEntry;
+  u8 z[0x28]={0}; memcpy(z,&g_samp,8);
+  lifo_push(e0+HO_HidNpadInternalState_full_key_lifo,HS_HidNpadCommonStateAtomicStorage,style==PAD_PRO?st:z,0x28,g_samp);
+  lifo_push(e0+HO_HidNpadInternalState_joy_dual_lifo,HS_HidNpadCommonStateAtomicStorage,style==PAD_DUAL?st:z,0x28,g_samp);
+  lifo_push(e0+HO_HidNpadInternalState_handheld_lifo,HS_HidNpadCommonStateAtomicStorage,z,0x28,g_samp);
+  lifo_push(eh+HO_HidNpadInternalState_handheld_lifo,HS_HidNpadCommonStateAtomicStorage,style==PAD_HANDHELD?st:z,0x28,g_samp);
+  lifo_push(eh+HO_HidNpadInternalState_full_key_lifo,HS_HidNpadCommonStateAtomicStorage,z,0x28,g_samp);
   for(int i=1;i<10;i++){ if(i==8) continue; u8* e=b+HO_HidSharedMemory_npad+i*HS_HidNpadSharedMemoryEntry;
     lifo_push(e+HO_HidNpadInternalState_full_key_lifo,HS_HidNpadCommonStateAtomicStorage,z,0x28,g_samp); }
   /* six-axis: at rest, gravity down */
@@ -72,10 +87,11 @@ void hid_update(void){
   float acc[3]={0,0,-1}; memcpy(six+HO_HidSixAxisSensorState_acceleration,acc,12);
   float dir[9]={1,0,0, 0,1,0, 0,0,1}; memcpy(six+HO_HidSixAxisSensorState_direction,dir,36);
   u32 sattr=1; memcpy(six+HO_HidSixAxisSensorState_attributes,&sattr,4);
-  lifo_push(e0+HO_HidNpadInternalState_full_key_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six,sizeof six,g_samp);
-  lifo_push(e0+HO_HidNpadInternalState_joy_dual_left_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six,sizeof six,g_samp);
-  lifo_push(e0+HO_HidNpadInternalState_joy_dual_right_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six,sizeof six,g_samp);
-  lifo_push(eh+HO_HidNpadInternalState_handheld_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six,sizeof six,g_samp);
+  u8 idle[HS_HidSixAxisSensorState]={0}; memcpy(idle,six,16);
+  lifo_push(e0+HO_HidNpadInternalState_full_key_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,style==PAD_PRO?six:idle,sizeof six,g_samp);
+  lifo_push(e0+HO_HidNpadInternalState_joy_dual_left_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,style==PAD_DUAL?six:idle,sizeof six,g_samp);
+  lifo_push(e0+HO_HidNpadInternalState_joy_dual_right_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,style==PAD_DUAL?six:idle,sizeof six,g_samp);
+  lifo_push(eh+HO_HidNpadInternalState_handheld_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,style==PAD_HANDHELD?six:idle,sizeof six,g_samp);
   /* touch */
   u8 ts[HS_HidTouchScreenState]; memset(ts,0,sizeof ts); memcpy(ts,&g_samp,8);
   if(g_pad.touch){ u32 cnt=1; memcpy(ts+HO_HidTouchScreenState_count,&cnt,4);
@@ -108,7 +124,7 @@ static int hid_disp(SvcObj* o, IpcCtx* c){
     case 68: case 82: out8(c,1); return 0;                                         /* IsSixAxisSensorFusionEnabled / AtRest */
     case 69: case 70: case 71: case 72: case 73: case 74: case 75: case 76: case 77: case 78: case 79: case 80: case 81: case 83: case 84: case 85: case 86: case 87: case 88: case 89:
       if(c->cmd==71||c->cmd==73||c->cmd==79||c->cmd==84||c->cmd==86||c->cmd==88){ out32(c,0); out32(c,0); } return 0;
-    case 100: g_style_supported=in32(c,0); no1_setup(); return 0;                  /* SetSupportedNpadStyleSet */
+    case 100: g_style_supported=in32(c,0); pad_setup(); return 0;                  /* SetSupportedNpadStyleSet */
     case 101: out32(c,g_style_supported); return 0;
     case 106: { u32 id=in32(c,0); int i= id==0x20? 8 : id==0x10? 9 : (int)(id&7);
       if(!g_style_ev[i]){ g_style_ev[i]=kevent_new("npad style",0); kobj_ref(&g_style_ev[i]->o); kevent_signal(g_style_ev[i]); }
@@ -129,7 +145,20 @@ static int hid_disp(SvcObj* o, IpcCtx* c){
     case 1000: g_comm_mode=in64(c,8); return 0;
     case 1001: out64(c,g_comm_mode); return 0;
     case 1003: out8(c,0); return 0;
-    case 102: case 103: case 104: case 107: case 109: case 122: case 123: case 124: case 125: case 126: case 130: case 131: case 132:
+    case 102: { /* SetSupportedNpadIdType */
+      u64 a,n;
+      if(buf_in(c,0,&a,&n) && a && n>=4 && n<=10*4 && n%4==0){
+        int no1=0, handheld=0;
+        for(u64 off=0;off<n;off+=4){
+          u32 id=gr32(a+off);
+          if(id==0) no1=1;
+          if(id==0x20) handheld=1;
+        }
+        g_allow_no1=no1; g_allow_handheld=handheld; pad_setup();
+      }
+      return 0;
+    }
+    case 103: case 104: case 107: case 109: case 122: case 123: case 124: case 125: case 126: case 130: case 131: case 132:
     case 201: case 204: case 206: case 207: case 209: case 210: case 212:
     case 1002: case 1004:
     case 300: case 301: case 302: case 303: case 304: case 305: case 306: case 307: case 308: case 309: case 310: case 311: case 312: case 313: case 314: case 315: case 316: case 317:
@@ -144,19 +173,33 @@ static int hidsys_disp(SvcObj* o, IpcCtx* c){ (void)o; (void)c; return 0; }
 
 static SvcObj* new_hidsys(void){ return svcobj_new("hid:sys",hidsys_disp,0); }
 
-/* No1 is one controller so it gets exactly one style bit: a pro controller if the game takes it, if not dual
-   joycons. two bits at once (FullKey|JoyDual) never happens on hw and nn::hid::GetVibrationDeviceHandles aborts on
-   it (kirby and the forgotten land at boot) */
-static void no1_setup(void){ if(!g_hid_shm) return; u8* b=kshmem_ptr(g_hid_shm);
-  if((g_style_supported&1) || !(g_style_supported&(1u<<2))) npad_setup(b,0,1u<<0,1u<<0);   /* FullKey, device: Pro Controller */
-  else npad_setup(b,0,1u<<2,(1u<<4)|(1u<<5));                                               /* JoyDual, devices: left + right Joy-Con */
-  if(g_style_ev[0]) kevent_signal(g_style_ev[0]); }
+/* Use one supported style. FullKey|JoyDual aborts in the vibration API.
+   Prefer the attached controls in handheld mode, but keep games that only
+   accept No1 playable. Docked games normally use No1. */
+static void pad_setup(void){
+  if(!g_hid_shm) return;
+  u32 style=0;
+  if(g_allow_handheld && (g_style_supported & PAD_HANDHELD)) style=PAD_HANDHELD;
+  if(g_allow_no1 && (g_opt_docked || !style)){
+    if(g_style_supported & PAD_PRO) style=PAD_PRO;
+    else if(g_style_supported & PAD_DUAL) style=PAD_DUAL;
+  }
+  u32 old=__atomic_load_n(&g_pad_style,__ATOMIC_RELAXED);
+  if(style==old) return;
+  u8* b=kshmem_ptr(g_hid_shm);
+  if(old) npad_setup(b,old==PAD_HANDHELD?8:0,0,0);
+  if(style==PAD_PRO) npad_setup(b,0,style,1u<<0);
+  if(style==PAD_DUAL) npad_setup(b,0,style,(1u<<4)|(1u<<5));
+  if(style==PAD_HANDHELD) npad_setup(b,8,style,(1u<<2)|(1u<<3));
+  __atomic_store_n(&g_pad_style,style,__ATOMIC_RELEASE);
+  if((old==PAD_HANDHELD || style==PAD_HANDHELD) && g_style_ev[8]) kevent_signal(g_style_ev[8]);
+  if(((old|style)&(PAD_PRO|PAD_DUAL)) && g_style_ev[0]) kevent_signal(g_style_ev[0]);
+  LOG("hid: player 1 style %u (supported %#x, No1 %d, Handheld %d)\n",style,g_style_supported,g_allow_no1,g_allow_handheld);
+}
 
 void svc_hid_init(void){
   g_hid_shm=kshmem_new(0x40000,"hid"); kobj_ref(&g_hid_shm->o);
-  u8* b=kshmem_ptr(g_hid_shm);
-  no1_setup();
-  npad_setup(b,8,1u<<1,(1u<<2)|(1u<<3));              /* Handheld */
+  pad_setup();
   hid_update(); hid_update();
   svc_register("hid",new_hid); svc_register("hid:sys",new_hidsys);
 }

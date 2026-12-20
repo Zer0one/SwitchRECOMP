@@ -552,12 +552,12 @@ static void guest_backtrace(CPU* c){
 /* SDK functions we replace with native code. only calls that go through the dispatch table see this, so calls from
    the game into the sdk module (PLT), that's how games get to these. nn::hid::ShowController*: the controller
    applet. tomodachi life (SDK 20) aborts inside ShowControllerSupport with hid 710 (npad not connected) before the
-   applet even launches. with one controller connected the applet returns right away: 1 player, No.1. SWR_NO_HLE=1
+   applet even launches. with one controller connected the applet returns right away: 1 player with the active pad id. SWR_NO_HLE=1
    turns this off */
 static void hle_ctrl_support(CPU* RESTRICT c, u64 entry){ (void)entry;
-  u64 info=c->x[0]; if(info>=AS_BASE && info<AS_SIZE){ u32 v[2]={1,0}; memcpy(GP(info),v,8); }   /* playerCount=1 (+pad), selectedId=No1 */
+  u64 info=c->x[0]; if(info>=AS_BASE && info<AS_SIZE){ u32 v[2]={1,hid_player_id()}; memcpy(GP(info),v,8); }   /* playerCount, selectedId */
   c->x[0]=0; c->pc=c->x[30];   /* return like RET: callers check pc == their return address */
-  static int said; if(!said){ said=1; LOG("hid: ShowControllerSupport answered by the runtime (1 player, controller 1)\n"); } }
+  static int said; if(!said){ said=1; LOG("hid: ShowControllerSupport answered by the runtime (1 player, pad %#x)\n",hid_player_id()); } }
 
 static void hle_ctrl_other(CPU* RESTRICT c, u64 entry){ (void)entry; c->x[0]=0; c->pc=c->x[30];
   static int said; if(!said){ said=1; LOG("hid: controller applet call answered by the runtime (ok)\n"); } }
