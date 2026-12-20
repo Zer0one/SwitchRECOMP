@@ -19,6 +19,8 @@ const SwrModule* g_mod;
 GuestFn* g_disp;
 GuestFn swr_interp_entry;
 char g_datadir[1024], g_exename[256], g_exedir[1024];
+/* Optional paths supplied by frontends such as RecompLauncher. */
+static char g_game_code_path[1200], g_game_data_path[1200];
 volatile int g_quit;
 int g_frames;
 int g_opt_diag=0;
@@ -372,9 +374,11 @@ static int load_code(void){
   if(swr_module_static){ g_mod=swr_module_static(); return g_mod? 0 : -1; }
   char p[1200];
 #if defined(_WIN32)
-  snprintf(p,sizeof p,"%s%s_code.dll",g_exedir,g_exename);
+  if(g_game_code_path[0]) snprintf(p,sizeof p,"%s",g_game_code_path);
+  else snprintf(p,sizeof p,"%s%s_code.dll",g_exedir,g_exename);
 #else
-  snprintf(p,sizeof p,"%s%s_code.so",g_exedir,g_exename);
+  if(g_game_code_path[0]) snprintf(p,sizeof p,"%s",g_game_code_path);
+  else snprintf(p,sizeof p,"%s%s_code.so",g_exedir,g_exename);
 #endif
   void* h=plat_dl_open(p);
   if(!h){
@@ -417,8 +421,16 @@ int swr_main(int argc, char** argv){
   split_path(argv[0]);
   char ini[1400];
   snprintf(ini,sizeof ini,"%s%s.ini",g_exedir,g_exename); ini_open(ini);
-  for(int i=1;i<argc;i++){ if(!strcmp(argv[i],"-v")) g_verbose=2; else if(!strncmp(argv[i],"--",2) && strchr(argv[i],'=')){ char k[256]; snprintf(k,sizeof k,"%s",argv[i]+2); char* e=strchr(k,'='); if(!e) continue; *e=0; backend_ini(k,e+1); if(!strcmp(k,"docked")) g_opt_docked=atoi(e+1); if(!strcmp(k,"fps_limit")){ g_opt_fps=atoi(e+1); if(g_opt_fps!=30 && g_opt_fps<60 && g_opt_fps!=0) g_opt_fps=60; } } }
-  snprintf(g_datadir,sizeof g_datadir,"%s%s_data/",g_exedir,g_exename);
+  for(int i=1;i<argc;i++){ if(!strcmp(argv[i],"-v")) g_verbose=2; else if(!strncmp(argv[i],"--",2) && strchr(argv[i],'=')){ char k[256]; snprintf(k,sizeof k,"%s",argv[i]+2); char* e=strchr(k,'='); if(!e) continue; *e=0;
+    if(!strcmp(k,"game_code_path")){ snprintf(g_game_code_path,sizeof g_game_code_path,"%s",e+1); continue; }
+    if(!strcmp(k,"game_data_path")){ snprintf(g_game_data_path,sizeof g_game_data_path,"%s",e+1); continue; }
+    backend_ini(k,e+1); if(!strcmp(k,"docked")) g_opt_docked=atoi(e+1); if(!strcmp(k,"fps_limit")){ g_opt_fps=atoi(e+1); if(g_opt_fps!=30 && g_opt_fps<60 && g_opt_fps!=0) g_opt_fps=60; } } }
+  if(g_game_data_path[0]){
+    size_t n=strlen(g_game_data_path);
+    if(n>=sizeof g_datadir-2) fatal("game_data_path is too long");
+    memcpy(g_datadir,g_game_data_path,n+1);
+    if(n && g_datadir[n-1]!='/' && g_datadir[n-1]!='\\'){ g_datadir[n++]='/'; g_datadir[n]=0; }
+  } else snprintf(g_datadir,sizeof g_datadir,"%s%s_data/",g_exedir,g_exename);
   snprintf(g_hints_path,sizeof g_hints_path,"%s%s.hints",g_exedir,g_exename);
   pm_init(&g_hint_lock); pm_init(&g_flock);
   plat_install_crash_handler();

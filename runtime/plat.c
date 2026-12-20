@@ -6,6 +6,7 @@
 /* platform glue: threads, timers, VM, files. win32 + posix */
 #include "rt.h"
 #include <time.h>
+#include <math.h>
 
 __thread void* tls_thread;
 int g_verbose = 1;
