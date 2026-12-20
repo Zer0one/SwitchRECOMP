@@ -171,6 +171,9 @@ static void ini_apply(const char* k, const char* v){
     else if(!strcmp(k,"keyboard_text")){ extern char g_opt_swkbd[64]; snprintf(g_opt_swkbd,sizeof g_opt_swkbd,"%s",v); }
     else if(!strcmp(k,"log")) g_verbose=atoi(v);
     else if(!strcmp(k,"diag")) g_opt_diag=atoi(v);
+#ifndef SWR_NO_OPUS
+    else if(!strcmp(k,"aob_music_volume")){ extern void music_volume(const char*);music_volume(v); }
+#endif
     else if(!strcmp(k,"audio_slowdown")) g_opt_audio_slowdown=atoi(v)!=0;
     else if(!strcmp(k,"smooth_recording")) g_opt_rec_smooth=atoi(v);
     else if(!strcmp(k,"recording_fps")){ g_opt_rec_fps=atoi(v); if(g_opt_rec_fps<15) g_opt_rec_fps=15; if(g_opt_rec_fps>60) g_opt_rec_fps=60; }
@@ -421,7 +424,7 @@ int swr_main(int argc, char** argv){
   split_path(argv[0]);
   char ini[1400];
   snprintf(ini,sizeof ini,"%s%s.ini",g_exedir,g_exename); ini_open(ini);
-  for(int i=1;i<argc;i++){ if(!strcmp(argv[i],"-v")) g_verbose=2; else if(!strncmp(argv[i],"--",2) && strchr(argv[i],'=')){ char k[256]; snprintf(k,sizeof k,"%s",argv[i]+2); char* e=strchr(k,'='); if(!e) continue; *e=0;
+  for(int i=1;i<argc;i++){ if(!strcmp(argv[i],"-v")) g_verbose=2; else if(!strncmp(argv[i],"--",2) && strchr(argv[i],'=')){ char k[1280]; snprintf(k,sizeof k,"%s",argv[i]+2); char* e=strchr(k,'='); if(!e) continue; *e=0;
     if(!strcmp(k,"game_code_path")){ snprintf(g_game_code_path,sizeof g_game_code_path,"%s",e+1); continue; }
     if(!strcmp(k,"game_data_path")){ snprintf(g_game_data_path,sizeof g_game_data_path,"%s",e+1); continue; }
     backend_ini(k,e+1); if(!strcmp(k,"docked")) g_opt_docked=atoi(e+1); if(!strcmp(k,"fps_limit")){ g_opt_fps=atoi(e+1); if(g_opt_fps!=30 && g_opt_fps<60 && g_opt_fps!=0) g_opt_fps=60; } } }

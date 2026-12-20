@@ -249,6 +249,23 @@ static VkResult present_run(const Present* x) {
     swr_vk_crumb("present: image %u", x->idx);
     VkResult r = vkQueuePresentKHR(g_vk.gfx, &pi);
     swr_vk_crumb("present: result %d", (int)r);
+    if(r==VK_SUCCESS || r==VK_SUBOPTIMAL_KHR){
+        static u64 t, n, worst, prev, last_sh, last_pipe;
+        u64 now=plat_ns();
+        if(t){
+            n++;
+            if(now-prev>worst) worst=now-prev;
+            if(now-t>=5000000000ull){
+                u64 pipes,hits,make_ms,wait_ms,sh,sh_ms;
+                vk_pipeline_stats(&pipes,&hits,&make_ms,&wait_ms,&sh,&sh_ms);
+                LOG("VK present: %.2f FPS, slowest %.2f ms, %llu shaders, %llu pipelines\n",
+                    n*1e9/(now-t),worst/1e6,sh-last_sh,pipes-last_pipe);
+                last_sh=sh; last_pipe=pipes;
+                t=now;n=worst=0;
+            }
+        } else t=now;
+        prev=now;
+    }
     return r;
 }
 static void present_queued(const void* p) {

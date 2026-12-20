@@ -877,6 +877,7 @@ static void inst(Ctx* c, u32 idx, u64 w, const Op* op){
                                                                                                          compiler emits) */
     }
     int s=tex_slot(c,off,type,array,shadow,0);
+    if(c->stage==ST_FS && type==1 && !array) crd=T("swr_uv(%d,%s)",s,crd);
     if(type==0) crd=T("vec2(%s, 0.5)",crd);
     if(array) crd=T("vec3(%s, float(%s))",crd,arr);
     const char* smp;
@@ -969,6 +970,7 @@ static void inst(Ctx* c, u32 idx, u64 w, const Op* op){
     const char* crd=T("vec2(%s,%s)",RF(c,ra),RF(c,rb)); const char* ofs=NULL; const char* dref=NULL;
     if(ao || dc){ crd=T("vec2(%s,%s)",RF(c,ra),RF(c,ra+1)); if(ao){ ofs=R(c,rb); if(dc) dref=RF(c,rb+1); } else dref=RF(c,rb); }
     int s=tex_slot(c,off,1,0,dc,0);
+    if(c->stage==ST_FS) crd=T("swr_uv(%d,%s)",s,crd);
     const char* smp;
     if(dc) smp= ofs? T("textureGatherOffset(tex%d, %s, %s, ivec2(bitfieldExtract(int(%s),0,6),bitfieldExtract(int(%s),8,6)))",s,crd,dref,ofs,ofs) : T("textureGather(tex%d, %s, %s)",s,crd,dref);
     else smp= ofs? T("textureGatherOffset(tex%d, %s, ivec2(bitfieldExtract(int(%s),0,6),bitfieldExtract(int(%s),8,6)), %u)",s,crd,ofs,ofs,comp) : T("textureGather(tex%d, %s, %u)",s,crd,comp);
@@ -996,6 +998,7 @@ static void inst(Ctx* c, u32 idx, u64 w, const Op* op){
     if(aoffi){ ofs=R(c,m); m++; }
     if(dc){ dref=RF(c,m); m++; }
     int s=tex_slot2(c,off,type,array,dc,eid==O_TLD,bl,blbank);
+    if(c->stage==ST_FS && type==1 && !array && eid!=O_TLD) crd=T("swr_uv(%d,%s)",s,crd);
     if(type==0){ crd= eid==O_TLD? T("ivec2(%s, 0)",crd) : T("vec2(%s, 0.5)",crd); dim=2; }
     if(array && id!=O_TLD) crd=T("vec%d(%s, float(%s))",dim+1,crd,arr);
     if(array && eid==O_TLD) crd=T("ivec%d(%s, int(%s))",dim+1,crd,arr);
@@ -1345,7 +1348,7 @@ char* shader_to_glsl(const u8* code, u32 max_bytes, int stage, ShaderInfo* si){
     /* no extension: the runtime draws once per layer with the target layer in swr_vp.z, and vertices meant for
        another layer get pushed off screen */
     else sb_put(D,"bool swr_lk=false;\n#define SWR_SET_LAYER(v) swr_lk=(int(v)!=int(swr_vp.z))\n"); }
-  if(stage==ST_FS && (si->sph[0]>>15&1)) {}
+  if(stage==ST_FS && si->ntex) sb_put(D,"uniform vec4 swr_rect[32];\nvec2 swr_uv(int i,vec2 p){return swr_rect[i].x==0.0?p:p*swr_rect[i].xy;}\n");
   if(stage==ST_FS && si->uses_position_in) sb_f(D,"layout(std140, binding=%d) uniform SWR_RS { vec4 swr_rs; };\n",g_rs_binding);   /* 1/res scale */
   /* packed binding numbers, intel's windows driver has very few: VS 0.., FS 1.., the rest 2.. */
   int slot= stage==ST_VS? 0 : stage==ST_FS? 1 : 2;

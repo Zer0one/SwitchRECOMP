@@ -151,6 +151,9 @@ int romfs_read(u64 off, void* dst, u64 size){
 #endif
     if(!f->logged){ f->logged=1; LOG("romfs: %s (%.1f KB)\n",f->path+g_romdir_len,(double)f->size/1024.0); }
     FILE* fp=rf_open(f->path);
+#ifndef SWR_NO_OPUS
+    if(off==f->off){extern void music_notice(const char*,FILE*,u64); music_notice(f->path+g_romdir_len,fp,f->size);}
+#endif
     if(!fp || plat_pread(fp,d,n,off-f->off)<(int)n){ memset(d,0,n); }
     d+=n; off+=n; size-=n;
   }

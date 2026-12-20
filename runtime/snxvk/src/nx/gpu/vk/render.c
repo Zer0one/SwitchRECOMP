@@ -414,6 +414,7 @@ static int clear_masked(u32 slot, u32 mask, const float* cc, VkRect2D rect, u32 
 /* gpu_trace_target=address[:bytes]: log the clears and draws that write a render target starting in [address,
    address + bytes) (one byte without a size), to find what produced a wrong target. Read on first use: draws and
    clears run on the GPU thread */
+static inline float target_coord(float scale, float value) { return scale * value; }
 static int trace_target(const Surf* s) {
     static int read;
     static u64 lo, bytes;
@@ -471,11 +472,12 @@ void vk_render_clear(GpuChannel* ch, u32 v) {
     if (layer >= layers) return;
     VkClearRect rect = {{{0, 0}, g_rp.ext}, layer, 1};
     if (r3d_clear_scissored(r)) {
+        float scale = n ? vk_rt_factor(rt[0]) : g_vk_scale;
         u32 xs = r[0x381], ys = r[0x382];
-        i32 x0 = (i32)vk_scf(xs & 0xFFFF), x1 = (i32)vk_scf(xs >> 16), y0 = (i32)vk_scf(ys & 0xFFFF),
-            y1 = (i32)vk_scf(ys >> 16);
+        i32 x0 = (i32)target_coord(scale, xs & 0xFFFF), x1 = (i32)target_coord(scale, xs >> 16), y0 = (i32)target_coord(scale, ys & 0xFFFF),
+            y1 = (i32)target_coord(scale, ys >> 16);
         if (r[0x4EB] & 1) {
-            i32 clip_height = (i32)vk_scf((float)(r[0x3FE] >> 16));
+            i32 clip_height = (i32)target_coord(scale, (float)(r[0x3FE] >> 16));
             i32 old_y0 = y0;
             y0 = clip_height - y1;
             y1 = clip_height - old_y0;
@@ -1554,10 +1556,19 @@ static VkDescriptorSet stage_set(GpuChannel* ch, int stage, VkSh* s, Surf** rt, 
                   draw->map_off[stage ? 1 : 0], draw->map_size[stage ? 1 : 0]);
     VkBuffer cb;
     u64 co;
-    if (stage == 4 && frame_consts(&cb, &co))
-        dw_buffer(&d, set, SNX_VKB_RS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cb, co, 16);
     u32 tcb = r[0x982];
     int nt = s->si.ntex > SH_MAXTEX ? SH_MAXTEX : s->si.ntex;
+    float *rs = NULL;
+    float ds = n ? vk_rt_factor(rt[0]) : g_vk_scale;
+    if (stage == 4 && (nt || ds != g_vk_scale)) {
+        u32 bytes=16*(nt+1);
+        rs=(float*)vk_stage(bytes, vk_stage_align(), &cb, &co);
+        if (!rs) return VK_NULL_HANDLE;
+        rs[0]=rs[1]=1.f/ds; rs[2]=ds; rs[3]=0.f;
+        for(int i=4;i<4*(nt+1);i++) rs[i]=1.f;
+        dw_buffer(&d,set,SNX_VKB_RS,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,cb,co,bytes);
+    } else if(stage == 4 && frame_consts(&cb, &co))
+        dw_buffer(&d, set, SNX_VKB_RS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cb, co, 16);
     int table_first[SH_INDEXED_TABLES] = {0}, table_count = 0;
     for (int i = 0; i < nt; i++) {
         ShTex* st = &s->si.tex[i];
@@ -1590,6 +1601,11 @@ static VkDescriptorSet stage_set(GpuChannel* ch, int stage, VkSh* s, Surf** rt, 
         if (!x || !x->have || x->handle != handle || (x->t && x->t->is_rt)) {
             x = &own;
             tex_resolve(ch, handle, x);
+        }
+        if(rs && x->have && st->type==1 && !st->array &&
+           (!(x->tic[5]>>31) || (x->tsc[1]&(1u<<25)))) {
+            rs[4*(i+1)]=1.f/((x->tic[4]&65535)+1);
+            rs[4*(i+1)+1]=1.f/((x->tic[5]&65535)+1);
         }
         Surf* t = x->t;
         if (st->flags & 2) return VK_NULL_HANDLE;
@@ -1746,7 +1762,7 @@ u64 g_vk_drawn, g_vk_skipped;
 /* NVB197_SET_VIEWPORT_COORDINATE_SWIZZLE (0x0A18) can negate Y before the scale and offset. A negative Vulkan
    height implements the same mapping without changing texture coordinates or guest render-target contents.
    Reference: NVIDIA open-gpu-doc/classes/3d/clb197.h. */
-VkViewport vk_render_viewport(const u32* r) {
+static VkViewport scaled_viewport(const u32* r, float scale) {
     float vt[6];
     memcpy(vt, &r[0x280], sizeof vt);
     float sx = vt[0], sy = vt[1], tx = vt[3], ty = vt[4], ax = sx < 0 ? -sx : sx, ay = sy < 0 ? -sy : sy;
@@ -1756,12 +1772,12 @@ VkViewport vk_render_viewport(const u32* r) {
         LOG_LIMIT(1, "vulkan: viewport scale %g x %g with transform enable %x\n", sx, sy, r[0x64B]);
     if (small) {
         u32 vx = r[0x300], vy = r[0x301];
-        vp = (VkViewport){vk_scf(vx & 0xFFFF), vk_scf(vy & 0xFFFF), vk_scf(vx >> 16), vk_scf(vy >> 16), 0, 1};
+        vp = (VkViewport){target_coord(scale, vx & 0xFFFF), target_coord(scale, vy & 0xFFFF), target_coord(scale, vx >> 16), target_coord(scale, vy >> 16), 0, 1};
     } else
-        vp = (VkViewport){vk_scf(tx - ax), vk_scf(ty - sy), vk_scf(2 * ax), vk_scf(2 * sy), 0, 1};
+        vp = (VkViewport){target_coord(scale, tx - ax), target_coord(scale, ty - sy), target_coord(scale, 2 * ax), target_coord(scale, 2 * sy), 0, 1};
     /* A lower-left window measures y from the surface clip's bottom. Match the 3D blit path's conversion. */
     if (r[0x4EB] & 1) {
-        vp.y += vk_scf((float)(r[0x3FE] >> 16));
+        vp.y += target_coord(scale, (float)(r[0x3FE] >> 16));
         vp.height = -vp.height;
     }
     if (((r[0x286] >> 4) & 7) == 3) {
@@ -1779,6 +1795,7 @@ VkViewport vk_render_viewport(const u32* r) {
     vp.maxDepth = zf < 0 ? 0 : zf > 1 ? 1 : zf;
     return vp;
 }
+VkViewport vk_render_viewport(const u32* r) { return scaled_viewport(r, g_vk_scale); }
 /* SWR: a viewport the device takes: finite, at most maxViewportDimensions, inside viewportBoundsRange (the
    size is clamped, x and y moved in). 0 when it can't be made one (not finite) */
 static int swr_viewport_ok(VkViewport* v) {
@@ -2733,7 +2750,8 @@ retry:
     if (k->nbind)
         rec_CmdBindVertexBuffers2(cb, 0, k->nbind, vbuf, voff, NULL, g_vk.has_dynamic_stride ? pl->stride : NULL);
 
-    VkViewport vp = vk_render_viewport(r);
+    float scale = n ? vk_rt_factor(rt[0]) : g_vk_scale;
+    VkViewport vp = scaled_viewport(r, scale);
     swr_vk_crumb("viewport %g %g %g %g depth %g..%g", vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth);
     /* SWR: a NaN height passed the check below, and nothing kept the values in the GPU's viewport limits. Out of
        range is undefined in Vulkan (Intel's driver may fall over): such a draw is skipped like an empty one */
@@ -2747,10 +2765,10 @@ retry:
     VkRect2D sc = {{0, 0}, g_rp.ext};
     if (r[0x380] & 1) {
         u32 xs = r[0x381], ys = r[0x382];
-        i32 x0 = (i32)vk_scf(xs & 0xFFFF), x1 = (i32)vk_scf(xs >> 16), y0 = (i32)vk_scf(ys & 0xFFFF),
-            y1 = (i32)vk_scf(ys >> 16);
+        i32 x0 = (i32)target_coord(scale, xs & 0xFFFF), x1 = (i32)target_coord(scale, xs >> 16), y0 = (i32)target_coord(scale, ys & 0xFFFF),
+            y1 = (i32)target_coord(scale, ys >> 16);
         if (r[0x4EB] & 1) {
-            i32 clip_height = (i32)vk_scf((float)(r[0x3FE] >> 16));
+            i32 clip_height = (i32)target_coord(scale, (float)(r[0x3FE] >> 16));
             i32 old_y0 = y0;
             y0 = clip_height - y1;
             y1 = clip_height - old_y0;
@@ -2953,6 +2971,7 @@ void vk_render_draw_texture(GpuChannel* ch) {
         return;
     }
     Surf* d = rt[0];
+    float scale = vk_rt_factor(d);
     if (t->f.depth || d->f.depth || t->f.is_int != d->f.is_int ||
         !format_has(t->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !format_has(d->f.vk, VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
         LOG_LIMIT(1, "vulkan: a draw texture between formats %d and %d can't be blitted (not drawn)\n", (int)t->f.vk,
@@ -2965,7 +2984,7 @@ void vk_render_draw_texture(GpuChannel* ch) {
         .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
         .srcOffsets = {{(i32)(sx0 * tsx), (i32)(sy0 * tsy), 0}, {(i32)(sx1 * tsx), (i32)(sy1 * tsy), 1}},
         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-        .dstOffsets = {{(i32)vk_scf(x0), (i32)vk_scf(y0), 0}, {(i32)vk_scf(x0 + w), (i32)vk_scf(y0 + h), 1}}};
+        .dstOffsets = {{(i32)target_coord(scale, x0), (i32)target_coord(scale, y0), 0}, {(i32)target_coord(scale, x0 + w), (i32)target_coord(scale, y0 + h), 1}}};
     int linear =
         (x.tsc[1] & 3) == 2 && !t->f.is_int && format_has(t->f.vk, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
     vk_render_end(); /* blits happen outside rendering passes */

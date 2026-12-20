@@ -499,8 +499,19 @@ static int profile_disp(SvcObj* o, IpcCtx* c){
       if(c->cmd==0){ u64 a,s; buf_out(c,0,&a,&s); if(a){ memset(GP(a),0,s); } }
       u8 base[0x38]; memset(base,0,sizeof base); memcpy(base,g_user_id,16); u64 ts=1600000000; memcpy(base+0x10,&ts,8); strcpy((char*)base+0x18,"Player");
       outbytes(c,base,0x38); return 0; }
-    case 10: out32(c,0); return 0;
-    case 11: out32(c,0); return 0;
+    /* IProfile returns the size and actual bytes of the same offline account JPEG. */
+    case 10: case 11: {
+      static const u8 avatar[] = {
+#include "local_profile.inc"
+      };
+      if (c->cmd==11) {
+        u64 a=0, size=0; buf_out(c,0,&a,&size);
+        if (!a || a>=AS_SIZE || size<sizeof avatar || sizeof avatar>AS_SIZE-a) return RC(124,4);
+        memcpy(GP(a),avatar,sizeof avatar);
+        LOG("Local account profile image: %u bytes\n",(unsigned)sizeof avatar);
+      }
+      out32(c,(u32)sizeof avatar); return 0;
+    }
   }
   return stub_ok(o,c); }
 

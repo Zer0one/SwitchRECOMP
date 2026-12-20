@@ -417,7 +417,11 @@ void video_poll(void){
   if(rx<-16000) b|=1ull<<20; if(ry>16000) b|=1ull<<21; if(rx>16000) b|=1ull<<22; if(ry<-16000) b|=1ull<<23;
   if(g_script[0]){ /* test input like the X11 backend: "ms:hex,ms:hex,..." holds those buttons for 300 ms */
     u64 el=(plat_ns()-g_start)/1000000ull; const char* p=g_script;
-    while(*p){ u64 t=strtoull(p,(char**)&p,10); if(*p!=':') break; p++; u64 m=strtoull(p,(char**)&p,16); if(el>=t && el<t+300) b|=m; if(*p==',') p++; } }
+    while(*p){ u64 t=strtoull(p,(char**)&p,10); if(*p!=':') break; p++; u64 m=strtoull(p,(char**)&p,16); u64 len=300; if(*p==':'){p++;len=strtoull(p,(char**)&p,10);} if(el>=t && el<t+len) {
+        b|=m&0xffffff;
+        if(m&(15ull<<40)){lx=axis(m,40,42);ly=axis(m,43,41);}
+        if(m&(1ull<<48)) {static u64 prev; if(t!=prev){prev=t; g_shot_req=1;}}
+      } if(*p==',') p++; } }
   g_pad.buttons=b; g_pad.lx=lx; g_pad.ly=ly; g_pad.rx=rx; g_pad.ry=ry;
 }
 

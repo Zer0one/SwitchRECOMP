@@ -123,7 +123,11 @@ static void audio_shutdown(void){
   pm_lock(&host_lock); device_close(); pm_unlock(&host_lock);
   pm_lock(&queue_lock); swr_aq_free(&output_queue); pm_unlock(&queue_lock);
 }
+#include "music.inc"
 void swr_audio_init(void){
+#ifndef SWR_NO_OPUS
+  pm_init(&music_lock); music_ready=1;
+#endif
   pm_init(&host_lock); pm_init(&queue_lock);
   host_tried=1; host_ready=host_open();
   if(host_ready && swr_aq_init(&output_queue,48000)){
@@ -137,11 +141,30 @@ void swr_audio_init(void){
 }
 void swr_audio_submit_at(const float* samples,unsigned frames,u64 sample_end){
   if(!frames || frames>SWR_AUDIO_FRAMES || audio_stopping()) return;
+#ifndef SWR_NO_OPUS
+  float with_music[SWR_AUDIO_FRAMES*2];
+  if(__atomic_load_n(&music_gain,__ATOMIC_RELAXED)){
+    memcpy(with_music,samples,frames*2*sizeof(float));
+    track_mix(with_music,frames); samples=with_music;
+  }
+#endif
 #if defined(SWR_RECORD_AUDIO)
   /* the recording keeps the original samples on the game/video timeline. only the live output gets stretched,
      F7 never encodes the slowed down audio */
   {extern void rec_audio(const float*,unsigned,u64); rec_audio(samples,frames,sample_end); }
 #endif
+  /* Optional pre-device meter, also available when no audio sink is connected. */
+  static __thread int meter=-1;
+  if(meter<0) meter=getenv("SWR_MIX_METER")!=NULL;
+  if(meter){
+    static __thread unsigned n,loud;
+    static __thread float peak;
+    float p=0;
+    for(unsigned i=0;i<frames*2;i++) if(fabsf(samples[i])>p) p=fabsf(samples[i]);
+    if(p>peak) peak=p;
+    n+=frames; if(p>0.0001f) loud+=frames;
+    if(n>=96000){ LOG("Mixer: peak %.5f, non-silent blocks %.1f%%\n",peak,100.0*loud/n); n=loud=0;peak=0; }
+  }
   if(!host_ready) return;
   if(!__atomic_load_n(&worker_running,__ATOMIC_ACQUIRE)){ host_write(samples,frames); return; }
   unsigned done=0;

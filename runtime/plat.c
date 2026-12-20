@@ -33,6 +33,8 @@ void fatal(const char* fmt, ...){
   char buf[4096]; va_list ap; va_start(ap,fmt); vsnprintf(buf,sizeof buf,fmt,ap); va_end(ap);
   logf_(0,"FATAL: %s\n",buf); g_exit_logged=1;
 #if defined(_WIN32)
+  /* A diagnostic CLI run should exit with the fatal status immediately. */
+  if(getenv("SWR_TEST_EXIT_FATAL")){fflush(NULL); _exit(1);}
   { extern void win_fatal_box(const char*); win_fatal_box(buf); }
 #else
   { char m[4400]; snprintf(m,sizeof m,"%s\n\nDetails are in %s.log",buf,g_exename); plat_message(m,1,1); }

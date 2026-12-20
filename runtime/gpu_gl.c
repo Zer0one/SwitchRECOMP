@@ -220,7 +220,7 @@ static u32 hkey(u64 a){ return (u32)((a>>8)^(a>>20))&(TEXH-1); }
 /* GPU thread time per category, for performance.txt */
 enum { TM_SH, TM_SHREADY, TM_STATE, TM_TEX, TM_BUF, TM_DRAW, TM_SWAP, TM_CB, TM_GB, TM_N };
 
-static u64 g_tm[TM_N], g_tmp[TM_N]; static u64 st_sh_new;
+static u64 g_tm[TM_N], g_tmp[TM_N]; static u64 st_sh_new, inline_compile, inline_disk, inline_dur, inline_disk_dur;
 #define TM(k_,code_) do{ u64 t_=plat_ns(); code_; g_tm[k_]+=plat_ns()-t_; }while(0)
 
 /* shadow sampler (compare) on a color texture. the switch compares against the red channel but GL needs a depth
@@ -433,7 +433,8 @@ static u32 max_levels(u32 w, u32 h, u32 d){ u32 m= w>h? w : h; if(d>m) m=d; u32 
 
 static Tex* tex_create(u64 gva, u32 w, u32 h, u32 d, u32 levels, GLenum target, GlFmt f, u32 fkey, u32 bl, u32 bh, u32 bd, u32 pitch, int is_rt){
   g_tmap_gen++;
-  Tex* t=calloc(1,sizeof *t); t->swz[0]=GL_RED; t->swz[1]=GL_GREEN; t->swz[2]=GL_BLUE; t->swz[3]=GL_ALPHA; t->gva=gva; t->w=w; t->h=h; t->d=d; t->levels=levels; t->target=target; t->f=f; t->fkey=fkey; t->bl=bl; t->bh=bh; t->bd=bd; t->pitch=pitch; t->is_rt=is_rt; t->scale=is_rt? swr_rt_scale(w,h,g_scale) : 1.0f;
+  Tex* t=calloc(1,sizeof *t); t->swz[0]=GL_RED; t->swz[1]=GL_GREEN; t->swz[2]=GL_BLUE; t->swz[3]=GL_ALPHA; t->gva=gva; t->w=w; t->h=h; t->d=d; t->levels=levels; t->target=target; t->f=f; t->fkey=fkey; t->bl=bl; t->bh=bh; t->bd=bd; t->pitch=pitch; t->is_rt=is_rt; /* Square RG16F feedback fields use fixed one-cell finite differences. */
+  t->scale=is_rt && !(w==h && f.ifmt==GL_RG16F)? swr_rt_scale(w,h,g_scale) : 1.0f;
   glGenTextures(1,&t->id); glBindTexture(target,t->id);
   GLenum ifmt=f.ifmt; u32 sw=TW(t), sh=TH(t);
   { u32 ml=max_levels(sw,sh,target==GL_TEXTURE_3D? d : 1); if(levels>ml) levels=ml; if(!levels) levels=1; t->levels=levels; }
@@ -855,7 +856,7 @@ static GLuint sampler_get(const u32* tsc){
 extern int g_glsl_version;
 struct WJob;
 typedef struct Sh { u64 hash; u32 key2; int stage; GLuint gl; ShaderInfo si; struct Sh* next; int failed; char* src;
-  GLuint sp; GLint uloc; int sps; struct WJob* sj; u32 clen; u64 qh; float lu[4]; int lu_ok; u64 skey; } Sh;   /* sp: this shader's own separable program */
+  GLuint sp; GLint uloc; int sps; struct WJob* sj; u32 clen; u64 qh; float lu[4]; int lu_ok; u64 skey; GLuint rect_prog; int rect_loc[32]; u32 rect_seen; u64 rect_dim[32]; } Sh;   /* sp: this shader's own separable program */
 
 static Sh* shh[1024];
 /* per address cache. shader_hash walks the whole program (~50us per stage per draw on big shaders), inside one
@@ -1258,18 +1259,21 @@ static int sh_sep_ready(Sh* s){
     if(g_pcache>0){ j->try_bin=1; snprintf(j->bin_path,sizeof j->bin_path,"shader_cache/%s_s%016llx.bin",g_pc_tag,(unsigned long long)key); }
     if(wr_push(&wq_hi,j)){ s->sj=j; s->sps=1; return 0; }
     free(j); }
+  u64 disk_start=plat_ns();
   if(g_pcache>0){ char path[160]; snprintf(path,sizeof path,"shader_cache/%s_s%016llx.bin",g_pc_tag,(unsigned long long)key); FILE* f=fopen(path,"rb");
     if(f){ u32 fmt=0, len=0; if(fread(&fmt,4,1,f)==1 && fread(&len,4,1,f)==1 && len && len<(64u<<20)){ void* b=malloc(len);
         if(fread(b,1,len,f)==len){ GLuint p=glCreateProgram(); p_glProgramParameteri(p,0x8258,GL_TRUE); p_glProgramBinary(p,fmt,b,(GLsizei)len); GLint ok=0; glGetProgramiv(p,GL_LINK_STATUS,&ok);
-          if(ok){ free(b); fclose(f); s->sp=p; s->sps=2; sh_uloc(s); pack_add_sh(key,s); return 1; } glDeleteProgram(p); }
+          if(ok){ inline_disk++; inline_disk_dur+=plat_ns()-disk_start; free(b); fclose(f); s->sp=p; s->sps=2; sh_uloc(s); pack_add_sh(key,s); return 1; } glDeleteProgram(p); }
         free(b); }
       fclose(f); } }
   struct WJob* j=calloc(1,sizeof *j); j->vs=s->src; j->key=key; j->keep=1; j->sep=1; j->stype=shader_gl_type(s->stage);
   if(g_worker==1 && wr_push(&wq_hi,j)){ s->sj=j; s->sps=1; return 0; }
   /* no compile thread, do it inline */
+  u64 inline_start=plat_ns();
   GLuint a=glCreateShader(j->stype); const char* s1=s->src; glShaderSource(a,1,&s1,NULL); glCompileShader(a);
   GLuint p=glCreateProgram(); glAttachShader(p,a); p_glProgramParameteri(p,0x8258,GL_TRUE); if(g_pcache>0) p_glProgramParameteri(p,GL_PROGRAM_BINARY_RETRIEVABLE_HINT,GL_TRUE);
   glLinkProgram(p); glDeleteShader(a); GLint ok=0; glGetProgramiv(p,GL_LINK_STATUS,&ok);
+  inline_compile++; inline_dur+=plat_ns()-inline_start;
   if(!ok){ glGetProgramInfoLog(p,sizeof j->log,NULL,j->log); WARN("shader %016llx failed to compile: %s\n",(unsigned long long)s->hash,j->log); glDeleteProgram(p); p=0; }
   else if(g_pcache>0){ GLint len=0; glGetProgramiv(p,GL_PROGRAM_BINARY_LENGTH,&len);
     if(len>0){ void* bb=malloc(len); GLenum fmt=0; GLsizei got=0; p_glGetProgramBinary(p,len,&got,&fmt,bb);
@@ -1675,12 +1679,64 @@ void gpu_gl_rt_reload(u64 gva){
 /* 2D blit from an RT, done on the GPU */
 static void state_dirty(void);
 
+/* NVN can reinterpret the two 32-bit words of D32F_S8 as RG32 and
+   copy R to R32F. Read the depth component directly. A raw byte copy
+   would use the wrong destination stride and lose GPU-written data. */
+static int depth_to_red(Tex* st, Surf2Dg* d, u32 tile, int dw, int dh,
+                        double sx, double sy, double sdx, double sdy){
+  static GLuint prog;
+  if (!prog) {
+    GLuint vs=compile(GL_VERTEX_SHADER,
+      "#version 430 core\n"
+      "void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.-1.,0.,1.); }",NULL,0);
+    GLuint fs=compile(GL_FRAGMENT_SHADER,
+      "#version 430 core\n"
+      "layout(binding=0) uniform sampler2D z; uniform vec4 stepXY; uniform vec4 grid;"
+      "layout(location=0) out float depthValue;"
+      "void main(){vec2 pixel=floor(gl_FragCoord.xy*grid.zw);"
+      "vec2 src=floor(stepXY.xy+pixel*stepXY.zw);"
+      "ivec2 sz=textureSize(z,0); ivec2 at=ivec2((src+0.5)*grid.xy);"
+      "depthValue=texelFetch(z,clamp(at,ivec2(0),sz-1),0).r;}",NULL,0);
+    if(vs && fs) prog=link2(vs,fs,0);
+    if(vs) glDeleteShader(vs);
+    if(fs) glDeleteShader(fs);
+    if(!prog) return 0;
+  }
+  Tex* dt=rt_texture(d->addr,d->width,d->height,d->format,tile,0);
+  if(!dt || st==dt || dt->f.ifmt!=GL_R32F || dt->target!=GL_TEXTURE_2D) return 0;
+  glBindFramebuffer(GL_FRAMEBUFFER,g_dfbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,dt->id,0);
+  GLenum b=GL_COLOR_ATTACHMENT0; glDrawBuffers(1,&b);
+  if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE){
+    glBindFramebuffer(GL_FRAMEBUFFER,g_fbo); return 0;
+  }
+  glDisable(GL_SCISSOR_TEST); glDisable(GL_FRAMEBUFFER_SRGB); glDisable(GL_BLEND);
+  glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_CULL_FACE);
+  glColorMaski(0,1,1,1,1); glViewport(0,0,TD(dt,dw),TD(dt,dh));
+  glUseProgram(prog); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,st->id); glBindSampler(0,0);
+  const float steps[4]={(float)sx,(float)sy,(float)sdx,(float)sdy};
+  const float grid[4]={(float)TW(st)/st->w,(float)TH(st)/st->h,(float)dw/TD(dt,dw),(float)dh/TD(dt,dh)};
+  glUniform4fv(glGetUniformLocation(prog,"stepXY"),1,steps);
+  glUniform4fv(glGetUniformLocation(prog,"grid"),1,grid);
+  glBindVertexArray(g_scratch_vao); glDrawArrays(GL_TRIANGLES,0,3);
+  glUseProgram(0); glBindFramebuffer(GL_FRAMEBUFFER,g_fbo); g_pipe_on=0; mb_reset(); state_dirty();
+  dt->last_used=st->last_used=g_frame; dt->wgen++; dt->gpu_written=1;
+  static int once; if(!once++){ LOG("Depth to R32F: GPU copy %ux%u to %dx%d\n",st->w,st->h,dw,dh); }
+  return 1;
+}
+
 int r3d_blit_gl(Surf2Dg* s, Surf2Dg* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx, double sdy){ state_dirty();
   Tex* st=tex_find_rt(s->addr);
   trace_note("BLIT2D %llx(%ux%u f%x%s) -> %llx(%ux%u f%x) dst(%d,%d %dx%d) src(%.1f,%.1f step %.3f,%.3f)\n",(unsigned long long)s->addr,s->width,s->height,s->format,st?" RT":"",
     (unsigned long long)d->addr,d->width,d->height,d->format,dx,dy,dw,dh,sx,sy,sdx,sdy);
   if(!st) return 0;
   u32 tile=(d->linear? 0x1000u : 0)|(d->bh<<4);
+  if(st->f.ifmt==GL_DEPTH32F_STENCIL8 && st->target==GL_TEXTURE_2D &&
+     s->format==0xcb && d->format==0xe5 && !s->linear && !d->linear &&
+     s->addr!=d->addr && !s->layer && !d->layer && s->depth==1 && d->depth==1 &&
+     !dx && !dy && dw>0 && dh>0 && (u32)dw<=d->width && (u32)dh<=d->height &&
+     sx>=0 && sy>=0 && sdx>0 && sdy>0 && sx+(dw-1)*sdx<st->w && sy+(dh-1)*sdy<st->h &&
+     depth_to_red(st,d,tile,dw,dh,sx,sy,sdx,sdy)) return 1;
   if(st->f.depth){
     /* a depth buffer copied with the 2D engine (as a 32 bit color surface) to be read as a texture later. sonic
        frontiers does it right after the gbuffer and all its lighting reads that copy: done from memory it was all
@@ -2011,8 +2067,12 @@ static GLuint tex_view(Tex* t, GLenum want){
   else return 0;
   if(t->f.fmt==0 && !t->f.compressed) return 0;
   if(t->view){ glDeleteTextures(1,&t->view); t->view=0; g_fb_sig_ok=0; }
+  /* A previous GL failure is unrelated to the texture view. */
+  GLenum prior=glGetError();
+  if(prior!=GL_NO_ERROR){static int prev; if(prev++<4)LOG("GL before texture view: %x\n",prior);}
   GLuint v=0; glGenTextures(1,&v); p_tview(v,want,t->id,t->f.ifmt,0,t->levels,0,nl);
-  if(glGetError()!=GL_NO_ERROR){ glDeleteTextures(1,&v); return 0; }
+  GLenum err=glGetError();
+  if(err!=GL_NO_ERROR){ static int errors; if(errors++<4)LOG("GL view: %x %ux%u format %x target %x want %x\n",err,t->w,t->h,t->f.ifmt,t->target,want); glDeleteTextures(1,&v); return 0; }
   t->view=v; t->view_target=want; st_tex_view++;
   t->vswz[0]=GL_RED; t->vswz[1]=GL_GREEN; t->vswz[2]=GL_BLUE; t->vswz[3]=GL_ALPHA;
   return v; }
@@ -2111,7 +2171,28 @@ static int bind_images(GpuChannel* ch, Sh* s){
     else glBindImageTexture(i,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_R32F); }
   return any; }
 
-static void bind_textures(GpuChannel* ch, int stage, Sh* s){
+/* Maxwell TEXHEAD_BL bit 191 selects normalized coordinates. The sampler
+   may override it via TEXSAMP1 bit 25. OpenGL uses normalized coordinates
+   on 2D textures. Scale by guest dimensions even at fractional host scale. */
+static void rect_sampler(Sh* s, GLuint prog, int i, const u32* tic, const u32* tsc){
+  int rect=!(tic[5]>>31) || (tsc[1]&(1u<<25));
+  u64 dims=rect? (1ull<<32)|((tic[4]&65535)|((tic[5]&65535)<<16)):0;
+  if(s->rect_prog!=prog){s->rect_prog=prog; s->rect_seen=0;}
+  if(s->rect_seen&(1u<<i)){
+    if(s->rect_dim[i]==dims) return;
+  } else {
+    char nm[48]; snprintf(nm,sizeof nm,"swr_rect[%d]",i);
+    s->rect_loc[i]=glGetUniformLocation(prog,nm); s->rect_seen|=1u<<i;
+  }
+  s->rect_dim[i]=dims;
+  if(s->rect_loc[i]<0) return;
+  float uv[4]={0};
+  if(rect){
+    uv[0]=1.f/((tic[4]&65535)+1);uv[1]=1.f/((tic[5]&65535)+1);
+  }
+  glProgramUniform4fv(prog,s->rect_loc[i],1,uv);
+}
+static void bind_textures(GpuChannel* ch, int stage, Sh* s, GLuint prog){
   u32* r=ch->r3d; u32 tcb=r[0x982];
   u64 tic_base=((u64)r[0x55D]<<32)|r[0x55E], tsc_base=((u64)r[0x557]<<32)|r[0x558]; g_tic_base=tic_base; g_tic_lim=r[0x55F];
   int mb= p_bt!=NULL, slot=(stage==0? 0 : stage==4? 1 : 2), nt=s->si.ntex; if(nt>32) nt=32;
@@ -2120,6 +2201,7 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s){
     u32 handle=sh_tex_handle(stage,tcb,st);
     u32 tic_id=handle&0xFFFFF, tsc_id=(handle>>20)&0xFFF;
     u32 tic[8], tsc[8]; gmem_read(tic_base+tic_id*32ull,tic,32); gmem_read(tsc_base+tsc_id*32ull,tsc,32);
+    if(stage==4 && st->type==1 && !st->array) rect_sampler(s,prog,i,tic,tsc);
     Tex* t=tex_from_tic(tic);
     /* SMO's bloom reads one mip of a chain it renders level by level, with the sampler clamped to that level (min
        LOD = max LOD = L). we bind that level's own render target instead of going through the chain, on some
@@ -2653,7 +2735,7 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
     if(g_sep>0){ if(!fs->lu_ok || memcmp(fs->lu,at,16)){ memcpy(fs->lu,at,16); fs->lu_ok=1; glProgramUniform4fv(atp,atl,1,at); } } else glProgramUniform4fv(atp,atl,1,at); }
   TM(TM_CB,(upload_cbufs(0,vs), gs?upload_cbufs(3,gs):(void)0, upload_cbufs(4,fs)));
   g_ngw=0; TM(TM_GB,(bind_gbufs(0,vs), gs?bind_gbufs(3,gs):(void)0, bind_gbufs(4,fs)));
-  int fs_imgs=0; TM(TM_TEX,(bind_textures(ch,0,vs), gs?bind_textures(ch,3,gs):(void)0, bind_textures(ch,4,fs), fs_imgs=bind_images(ch,fs)));
+  int fs_imgs=0; TM(TM_TEX,(bind_textures(ch,0,vs,vpp), gs?bind_textures(ch,3,gs,gsp):(void)0, bind_textures(ch,4,fs,atp), fs_imgs=bind_images(ch,fs)));
   /* vertex attribs */
   u64 tb0_=plat_ns();
   glBindVertexArray(g_vao);
@@ -3103,10 +3185,23 @@ static void tex_free(Tex* t){
 
 static void gpu_evict_step(void){
   static u32 cur, vcur; if(g_tr_on) return; int any=0;
-  for(int n=0;n<TEXH/64;n++,cur=(cur+1)&(TEXH-1)){
+  /* Retired render targets are a cache. Hundreds of frames of large
+     transient attachments can displace the working set on an iGPU.
+     Estimate their storage during each sweep. Only accelerate eviction
+     of retired entries. Live guest addresses stay eligible for reuse. */
+  static u64 retired_bytes; static int pressure;
+  const u32 buckets=pressure? TEXH/16 : TEXH/64;
+  for(u32 n=0;n<buckets;n++,cur=(cur+1)&(TEXH-1)){
+    if(!cur){
+      pressure=retired_bytes>(pressure?128ull:256ull)*1024*1024;
+      retired_bytes=0;
+    }
     for(Tex** pp=&texh[cur];*pp;){ Tex* t=*pp; u32 age=g_frame-t->last_used; int busy=(t==g_zt); for(int i=0;i<8;i++) if(g_rt[i]==t) busy=1;
-      int old= t->is_rt? (t->gva==~0ull && age>300) : (age>2400);
-      if(old && !busy){ *pp=t->next; tex_free(t); st_tex_evict++; any=1; } else pp=&t->next; } }
+      int retired=t->is_rt && t->gva==~0ull;
+      int old=t->is_rt? (retired && age>(pressure?8u:300u)) : (age>2400);
+      if(old && !busy){ *pp=t->next; tex_free(t); st_tex_evict++; any=1; }
+      else { if(retired) retired_bytes+=(u64)TW(t)*TH(t)*t->f.bpp;
+             pp=&t->next; } } }
   if(any){ mb_reset(); g_fb_sig_ok=0; memset(g_tdc,0,sizeof g_tdc); g_tmap_gen++; }
   /* buffer cache, counted in frames: a range that never gets used again goes after 8 frames, anything unused for
      600, and over the budget anything unused for 30. xenoblade 2 submits once a frame and streams ~16 MB of new
@@ -3185,7 +3280,7 @@ static void APIENTRY gl_dbg(GLenum src, GLenum type, GLuint id, GLenum sev, GLsi
    the GLSL of every new program (doesn't depend on the driver) gets added to shader_cache/shader_pack.bin. at
    startup whatever isn't in the binary cache yet gets compiled in the background, the pack can be copied to
    another pc */
-#define PACK_PATH "shader_cache/shader_pack_v3.bin"   /* versioned with the translator */
+#define PACK_PATH "shader_cache/shader_pack_v3_rect1.bin"   /* versioned with the translator */
 static u64* pk_keys; static u32 pk_n, pk_cap;
 
 static int pk_has(u64 k){ if(!pk_cap) return 0; u32 i=(u32)(k^(k>>29))&(pk_cap-1); while(pk_keys[i]){ if(pk_keys[i]==k) return 1; i=(i+1)&(pk_cap-1); } return 0; }
@@ -3445,6 +3540,18 @@ static void gpu_thread(void* arg){ t_gpu_thread=1;
           (unsigned long long)st_clears,(unsigned long long)st_shaders,(unsigned long long)st_pres_rt,(unsigned long long)st_pres_cpu,
           (unsigned long long)st_tex_ok,(unsigned long long)st_tex_rt,(unsigned long long)st_tex_null,(unsigned long long)st_tex_mismatch,(unsigned long long)g_dma_copies,(unsigned long long)g_compute_launches,(unsigned long long)st_compiling);
         { u64 tn=0, tb=0, rn=0, rb=0; for(int k=0;k<TEXH;k++) for(Tex* t=texh[k];t;t=t->next){ u64 b=(u64)t->w*t->h*(t->d? t->d : 1)*(t->f.bpp && !t->f.compressed? t->f.bpp : 4); if(t->is_rt){ rn++; rb+=b; } else { tn++; tb+=b; } }
+          {
+            static u64 prev_new;
+            LOG("Inline shaders: %llu new, %llu compiled (%.2f ms), %llu binary hits (%.2f ms)\n",
+              (unsigned long long)(st_sh_new-prev_new),inline_compile,inline_dur/1e6,inline_disk,inline_disk_dur/1e6);
+            prev_new=st_sh_new; inline_compile=inline_disk=inline_dur=inline_disk_dur=0;
+            unsigned n[4]={0};u64 sz[4]={0};
+            for(int k=0;k<TEXH;k++)for(Tex* t=texh[k];t;t=t->next)if(t->is_rt){
+              int i=t->gva==~0ull?(t->alias?1:2):(g_frame-t->last_used>8?3:0);
+              n[i]++; sz[i]+=(u64)TW(t)*TH(t)*t->f.bpp;
+            }
+            LOG("RT count/MiB: active %u/%llu parked %u/%llu invalid %u/%llu idle %u/%llu\n",n[0],sz[0]>>20,n[1],sz[1]>>20,n[2],sz[2]>>20,n[3],sz[3]>>20);
+          }
           LOG("gpu memory: buffer cache %llu buffers %llu MB, textures %llu (~%llu MB), render targets %llu (~%llu MB at x1)\n",(unsigned long long)g_vbc_n,(unsigned long long)(g_vbc_bytes>>20),
             (unsigned long long)tn,(unsigned long long)(tb>>20),(unsigned long long)rn,(unsigned long long)(rb>>20)); }
         static u64 last_frames_pf;
@@ -3453,7 +3560,7 @@ static void gpu_thread(void* arg){ t_gpu_thread=1;
               (double)(g_frame-last_frames)*1e9/(double)dt,(int)((g_gpu_busy-last_busy)*100/dt)); }
           last_t=now; last_busy=g_gpu_busy; last_frames=g_frame; }
           { /* performance.txt: short summary to figure out problems on someone else's pc */
-            static u64 l_now, l_pcpu, l_gcpu, l_cn, l_cns, l_fr2, l_skip, l_dr2; FILE* rf=g_rf; u64 t_start=g_rf_t0; if(!rf){ rf=g_rf=fopen("performance.txt","w"); t_start=g_rf_t0=now; if(rf){ extern int plat_ncpu(void);
+            static u64 l_now, l_pcpu, l_gcpu, l_cn, l_cns, l_fr2, l_skip, l_dr2; FILE* rf=g_rf; u64 t_start=g_rf_t0; if(!rf){ rf=g_rf=fopen("performance.txt","w"); t_start=g_rf_t0=now; if(rf){ if(g_verbose<2) setvbuf(rf,NULL,_IOFBF,65536); extern int plat_ncpu(void);
                 fprintf(rf,"SwitchRecomp - performance (each line = last few seconds). CPU: %d cores. GPU: %s\n",plat_ncpu(),(const char*)glGetString(GL_RENDERER));
                 { extern int g_code_tcc; if(g_code_tcc) fprintf(rf,"WARNING: the game code was compiled with TCC and runs several times slower than with GCC. Recompile with GCC.\n"); }
                 fprintf(rf," sec |  FPS | process CPU | GPU thread (CPU) | draws/frame | shaders compiled (avg ms, max) | draws waiting for shader\n"); } }
@@ -3472,7 +3579,7 @@ static void gpu_thread(void* arg){ t_gpu_thread=1;
                 { static u64 l_gl; u64 g=glq_thread_cpu_ns(); if(g && l_gl && dtn) fprintf(rf,"      GL thread (video driver) CPU: %d%% of a core\n",(int)((g-l_gl)*100/dtn)); l_gl=g; }
                 { static u64 l_lg, l_lns; u64 ng=st_lsfg_gen-l_lg; if(ng){ fprintf(rf,"      frame generation (LSFG): +%llu frames -> %.1f FPS on screen, %.1f ms of GPU thread per generated frame\n",
                     (unsigned long long)ng,(double)(frn+ng)*1e9/(double)dtn,(double)(st_lsfg_ns-l_lns)/(double)ng/1e6); } l_lg=st_lsfg_gen; l_lns=st_lsfg_ns; } }
-              fflush(rf); g_cmp_max=0; }
+              if(g_verbose>=2) fflush(rf); g_cmp_max=0; }
             l_now=now; l_pcpu=pc; l_gcpu=gc; l_cn=g_cmp_n; l_cns=g_cmp_ns; l_fr2=g_frame; l_skip=st_compiling; l_dr2=st_drawn; }
           { static u64 l_cbs, l_cbb, l_vbh, l_vbu, l_tex, l_dr; u64 fr=g_frame-last_frames_pf; if(!fr) fr=1;
             static u64 l_shf, l_sh, l_fbs, l_tbs, l_urw, l_tck, l_ss, l_dm, l_csg, l_css, l_csn, l_th, l_tm; extern u64 g_draws_merged;

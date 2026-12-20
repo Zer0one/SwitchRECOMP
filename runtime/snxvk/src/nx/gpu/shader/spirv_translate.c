@@ -118,6 +118,16 @@ static u32 dc_compare_indexed(DirectCtx* c, int slot, u32 reference, u32 texel) 
     return result;
 }
 /* a sample with a depth reference (dref 0: none), implicit lod or lod: compared in the shader on a color texture */
+/* Fragment rectangle sampling uses guest pixels, independently of
+   internal resolution. The descriptor carries reciprocal guest dimensions. */
+static void rect_uv(DirectCtx* c, int slot, u32 *x, u32 *y){
+    u32 index=spv_emit_constant_u32(&c->emit,c->u32_type,(u32)slot+1);
+    u32 one=spv_emit_constant_u32(&c->emit,c->u32_type,1);
+    u32 sx=spv_emit_uniform_component(&c->emit,c->scale_pointer,c->scale_buffer,c->zero,index,c->zero,c->f32_type);
+    u32 sy=spv_emit_uniform_component(&c->emit,c->scale_pointer,c->scale_buffer,c->zero,index,one,c->f32_type);
+    *x=spv_emit_fmul(&c->emit,c->f32_type,*x,sx);
+    *y=spv_emit_fmul(&c->emit,c->f32_type,*y,sy);
+}
 static u32 sample_dref(DirectCtx* c, const ShaderInfo* si, int slot, u32 vec4_type, u32 coords, u32 dref, int use_lod,
                        u32 lod) {
     int func = dref ? dc_color_func(si, slot) : -1;
@@ -3458,9 +3468,9 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         fragcoord = spv_emit_fragcoord_input(&c->emit, vec4);
         interfaces[count++] = fragcoord;
     }
-    if (needs_scale) {
+    if (needs_scale || (stage == ST_FS && texture_count)) {
         c->scale_buffer =
-            spv_emit_uniform_vec4_array(&c->emit, vec4, c->f32_type, c->u32_type, 1, SNX_VKB_RS, 1, &c->scale_pointer);
+            spv_emit_uniform_vec4_array(&c->emit, vec4, c->f32_type, c->u32_type, 1, SNX_VKB_RS, stage == ST_FS ? 1 + texture_count : 1, &c->scale_pointer);
         interfaces[count++] = c->scale_buffer;
     }
     for (u32 i = 0; i < 18; i++) {
@@ -3640,6 +3650,12 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
     }
     u32 pc = 0, loop_header = 0, loop_dispatch = 0, dispatch_default = 0, dispatch_merge = 0, loop_continue = 0,
         loop_merge = 0;
+    /* Forward-only control flow reaches each basic block at most once.
+       A sequence of structured selections reconverges every lane before
+       the next block. It needs no subgroup minimum or dispatch back edge.
+       Keep the interpreter loop for actual loops and dynamic jumps. */
+    int forward = has_flow && (stage == ST_FS || stage == ST_VS) &&
+                  !has_calls && !dynamic_stack && !has_pexit && !has_barrier && !needs_subgroup;
     u32 *case_labels = NULL, *case_literals = NULL;
     u8* block_start = NULL;
     size_t case_count = 0;
@@ -3669,6 +3685,9 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         for (u32 i = 11; i < n; i++) {
             if (!IDX_OK(i)) continue;
             int id = decode(insn[i])->id;
+            if (id == O_BRX || (id == O_BRA && bra_target(insn[i],i) <= i) ||
+                ((id == O_SYNC || id == O_BRK || id == O_CONT) &&
+                 (!pop_targets || pop_targets[i] <= i))) forward = 0;
             if (id == O_BRX) {
                 u32 targets[64];
                 int count = shader_brx_targets(insn, i, n, targets, 64);
@@ -3696,6 +3715,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
                 case_literals[case_count] = i;
                 case_labels[case_count++] = spv_emit_id(&c->emit);
             }
+        if (forward) converge = 0;
         if (converge) {
             wait_label = spv_emit_id(&c->emit);
             case_literals[case_count] = UINT32_MAX - 1;
@@ -3710,6 +3730,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
             for (u32 i = 0; i < 32; i++)
                 if (output_attrs[i]) spv_emit_store(&c->emit, output_attrs[i], empty);
         }
+        if (!forward) {
         spv_emit_branch(&c->emit, loop_header);
         spv_emit_label(&c->emit, loop_header);
         spv_emit_loop_merge(&c->emit, loop_merge, loop_continue);
@@ -3731,6 +3752,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         }
         spv_emit_selection_merge(&c->emit, dispatch_merge);
         spv_emit_switch_u32(&c->emit, selector, dispatch_default, case_literals, case_labels, case_count);
+        }
     }
     if ((stage == ST_VS || stage == ST_TES || stage == ST_GS) && !has_flow) {
         u32 one_f = spv_emit_constant_f32(&c->emit, c->f32_type, 1.0f);
@@ -3749,7 +3771,17 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
             c->sampler[c->swapped - 1] = c->texture_array;
             c->swapped = 0;
         }
-        if (has_flow && block_start[i]) { spv_emit_label(&c->emit, case_labels[case_index++]); }
+        if (has_flow && block_start[i]) {
+            if (forward) {
+                u32 current = spv_emit_load(&c->emit, c->u32_type, pc);
+                u32 addr = spv_emit_constant_u32(&c->emit, c->u32_type, i);
+                u32 active = spv_emit_i_equal(&c->emit, c->bool_type, current, addr);
+                dispatch_merge = spv_emit_id(&c->emit);
+                spv_emit_selection_merge(&c->emit, dispatch_merge);
+                spv_emit_branch_conditional(&c->emit, active, case_labels[case_index], dispatch_merge);
+            }
+            spv_emit_label(&c->emit, case_labels[case_index++]);
+        }
         if (has_flow && (next_instruction(i, n) >= n || block_start[next_instruction(i, n)])) {
             u32 following = spv_emit_constant_u32(&c->emit, c->u32_type, next_instruction(i, n));
             spv_emit_store(&c->emit, pc, following);
@@ -6159,6 +6191,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
             u32 x = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, array ? a + 1 : a));
             u32 y = encoding == 0 ? spv_emit_constant_f32(&c->emit, c->f32_type, 0.5f)
                                   : spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, texs_y(encoding, a, b)));
+            if(stage==ST_FS && type==1 && !array) rect_uv(c,slot,&x,&y);
             u32 uv = array       ? spv_emit_vec3_construct(&c->emit, vec3, x, y, array_layer(c, a))
                      : type >= 2 ? spv_emit_vec3_construct(&c->emit, vec3, x, y,
                                                            spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, b)))
@@ -6194,6 +6227,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
             u32 x = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a + array));
             u32 y = type == 0 ? spv_emit_constant_f32(&c->emit, c->f32_type, 0.5f)
                               : spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a + array + 1));
+            if(stage==ST_FS && type==1 && !array) rect_uv(c,slot,&x,&y);
             u32 coords =
                 type == 3 && array ? spv_emit_vec4_construct(
                                          &c->emit, vec4,
@@ -6390,6 +6424,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
             u32 x = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a + array));
             u32 y = type == 0 ? spv_emit_constant_f32(&c->emit, c->f32_type, 0.5f)
                               : spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a + array + 1));
+            if(stage==ST_FS && type==1 && !array) rect_uv(c,slot,&x,&y);
             u32 coords =
                 type < 2 ? spv_emit_vec2_construct(&c->emit, vec2, x, y)
                          : spv_emit_vec3_construct(&c->emit, vec3, x, y,
@@ -6430,6 +6465,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
                         ? spv_emit_constant_f32(&c->emit, c->f32_type, 0.5f)
                         : spv_emit_bitcast(&c->emit, c->f32_type,
                                            reg_read(c, op == O_TLD4S && !shadow && !B(w, 51, 1) ? b : a + array + 1));
+            if(stage==ST_FS && type==1 && !array) rect_uv(c,slot,&x,&y);
             u32 coords;
             if (!array && type != 3)
                 coords = spv_emit_vec2_construct(&c->emit, vec2, x, y);
@@ -6642,8 +6678,10 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         u32 next = next_instruction(i, n);
         if (has_flow && (next >= n || block_start[next]) && (guard_merge || op != O_EXIT || has_pexit || c->discarded))
             spv_emit_branch(&c->emit, dispatch_merge);
+        if (forward && (next >= n || block_start[next])) spv_emit_label(&c->emit, dispatch_merge);
     }
     if (has_flow) {
+        if (!forward) {
         /* A branch outside the decoded instruction range must terminate. A switch
            default that simply loops would leave a GPU invocation spinning forever. */
         if (converge) { /* lanes ahead of the subgroup's lowest pc wait for this iteration */
@@ -6661,6 +6699,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         spv_emit_label(&c->emit, loop_continue);
         spv_emit_branch(&c->emit, loop_header);
         spv_emit_label(&c->emit, loop_merge);
+        }
         if (c->discarded) {
             u32 kill_label = spv_emit_id(&c->emit), kept = spv_emit_id(&c->emit);
             u32 discard = spv_emit_load(&c->emit, c->bool_type, c->discarded);

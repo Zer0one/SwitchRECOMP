@@ -420,6 +420,11 @@ typedef struct Surf {
 enum { VK_LRU_NONE, VK_LRU_TEX, VK_LRU_RT };
 /* resolution= in the .ini: render targets are made this much bigger (read once, at startup) */
 extern float g_vk_scale;
+/* Square RG16F feedback fields store two simulation variables per cell.
+   A nearest sample offset by one guest texel must reach the adjacent cell. */
+static inline float vk_rt_factor(const Surf *s) {
+    return s && s->w == s->h && s->f.vk == VK_FORMAT_R16G16_SFLOAT ? 1.f : g_vk_scale;
+}
 u32 vk_sc(u32 v);      /* a size or coordinate scaled, at least 1 */
 float vk_scf(float v); /* the same for viewport values */
 /* w in pixels; pitch: bytes per row of a pitch-linear target (the register holds it in place of the width) */

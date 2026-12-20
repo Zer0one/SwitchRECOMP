@@ -169,12 +169,13 @@ static Surf* surf_create(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 b
     s->gva = gva;
     s->w = w;
     s->h = h;
-    s->sw = is_rt ? vk_sc(w) : w;
-    s->sh = is_rt ? vk_sc(h) : h;
+    s->f = f;
+    int scaled = is_rt && vk_rt_factor(s) != 1.f;
+    s->sw = scaled ? vk_sc(w) : w;
+    s->sh = scaled ? vk_sc(h) : h;
     s->layers = layers;
     s->levels = 1;
     s->fkey = fkey;
-    s->f = f;
     s->bl = bl;
     s->bh = bh;
     s->pitch = pitch;
@@ -1206,6 +1207,57 @@ int vk_cache_image_create(const VkImageCreateInfo* ii, VkImage* img, VmaAllocati
     return 0;
 }
 
+/* The R plane of a D32F_S8 target viewed as RG32F is its depth
+   component. Copy only that aspect to scratch. Gather the nearest
+   pixels with the 2D engine's existing compute kernel. Requires no
+   hardware depth blit and no CPU readback. */
+static int depth_to_red(Surf* st, const Surf2D* d, int dw, int dh,
+                        double sx, double sy, double du, double dv) {
+    vk_render_end();
+    vk_surf_touch(st);
+    Surf* dt=vk_rt(d->addr,d->width,d->height,d->format,d->bh<<4,0,d->pitch);
+    if(!dt || st==dt || dt->f.vk!=VK_FORMAT_R32_SFLOAT || !st->sw || !st->sh) return 0;
+    u32 w=(u32)(dw*g_vk_scale+0.5), h=(u32)(dh*g_vk_scale+0.5);
+    if(w>dt->sw) w=dt->sw;
+    if(h>dt->sh) h=dt->sh;
+    if(!w || !h)return 0;
+    u64 cap,at,table=(4ull*st->sw*st->sh+15)&~15ull, size=4ull*(w+h);
+    u64 output=(table+size+255)&~255ull, used=output+4ull*w*h+16;
+    VkBuffer tb,scr=vk_bl_scratch(used,&cap);
+    if(!scr || cap<used) return 0;
+    u32* map=(u32*)vk_stage(size,vk_stage_align(),&tb,&at);
+    if(!map)return 0;
+    for(u32 i=0;i<w;i++){
+        double x=sx*g_vk_scale+(i+0.5)*du;
+        map[i]=x<=0?0:x>=st->sw?st->sw-1:(u32)x;
+    }
+    for(u32 i=0;i<h;i++){
+        double y=sy*g_vk_scale+(i+0.5)*dv;
+        map[w+i]=y<=0?0:y>=st->sh?st->sh-1:(u32)y;
+    }
+    snx_le32_array(map,w+h);
+    vk_rt_note_read(st);
+    VkCommandBuffer cb=vk_cmd();
+    vk_all_barrier(cb);
+    vk_surf_use(cb,st,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+    VkBufferImageCopy in={.imageSubresource={VK_IMAGE_ASPECT_DEPTH_BIT,0,0,1},.imageExtent={st->sw,st->sh,1}};
+    rec_CmdCopyImageToBuffer(cb,st->img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,scr,1,&in);
+    VkBufferCopy tc={at,table,size};
+    rec_CmdCopyBuffer(cb,tb,scr,1,&tc);
+    vk_all_barrier(cb);
+    if(!vk_tc_blit(cb,4,w*4,h,scr,used,0,st->sw*4,table,table+4ull*w,scr,output,w*4))return 0;
+    vk_all_barrier(cb);
+    vk_surf_use(cb,dt,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferImageCopy out={.bufferOffset=output,.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={w,h,1}};
+    rec_CmdCopyBufferToImage(cb,scr,dt->img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&out);
+    vk_all_barrier(cb);
+    vk_surf_wrote(dt);
+    if(w==dt->sw && h==dt->sh) vk_rt_drawn_full(dt);else vk_rt_drawn(dt);
+    vk_surf_touch(dt);
+    static int once;if(!once++){LOG("VK depth plane to R32F via compute %ux%u\n",w,h);}
+    return 1;
+}
+
 /* A 2D blit whose source is a depth target: the game copies the depth buffer's texels as a color surface of their
    size (Pokemon Legends Z-A blits its D24S8 depth as BGRA8 into another depth buffer, which its lighting tests
    against, and halves it for half-size passes). The texels are copied whole on the console, so here the depth and
@@ -1262,6 +1314,11 @@ static int blit_depth(Surf* st, const Surf2D* s, const Surf2D* d, int dx, int dy
 int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
               double sdy) {
     Surf* st = vk_rt_find(s->addr);
+    if(st && st->layout!=VK_IMAGE_LAYOUT_UNDEFINED && st->f.vk==VK_FORMAT_D32_SFLOAT_S8_UINT &&
+       s->format==0xcb && d->format==0xe5 && !s->linear && !d->linear && !s->layer && !d->layer &&
+       s->depth==1 && d->depth==1 && s->addr!=d->addr && st->w==s->width && st->h==s->height &&
+       !dx && !dy && dw>0 && dh>0 && (u32)dw<=d->width && (u32)dh<=d->height)
+        return depth_to_red(st,d,dw,dh,sx,sy,sdx,sdy);
     if (st && st->f.depth && st->layout != VK_IMAGE_LAYOUT_UNDEFINED && dw > 0 && dh > 0)
         return blit_depth(st, s, d, dx, dy, dw, dh, sx, sy, sdx, sdy);
     if (!st || st->f.depth || st->layout == VK_IMAGE_LAYOUT_UNDEFINED || dw <= 0 || dh <= 0) return 0;
@@ -1271,13 +1328,13 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
     if (!dt || dt == st || dt->f.depth || st->f.is_int != dt->f.is_int) return 0;
     if (!blit_ok(st->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !blit_ok(dt->f.vk, VK_FORMAT_FEATURE_BLIT_DST_BIT))
         return 0;
-    /* in the images' pixels: targets are scaled */
-    float S = g_vk_scale;
+    /* In the source and destination image pixels. */
+    float S = vk_rt_factor(st), D = vk_rt_factor(dt);
     i32 x0 = (i32)(sx * S), y0 = (i32)(sy * S), x1 = (i32)((sx + sdx * dw) * S + 0.5),
         y1 = (i32)((sy + sdy * dh) * S + 0.5);
-    i32 X1 = (i32)((dx + dw) * S + 0.5f), Y1 = (i32)((dy + dh) * S + 0.5f);
-    dx = (i32)(dx * S);
-    dy = (i32)(dy * S);
+    i32 X1 = (i32)((dx + dw) * D + 0.5f), Y1 = (i32)((dy + dh) * D + 0.5f);
+    dx = (i32)(dx * D);
+    dy = (i32)(dy * D);
     if (x1 > (i32)st->sw) x1 = (i32)st->sw;
     if (y1 > (i32)st->sh) y1 = (i32)st->sh;
     if (X1 > (i32)dt->sw) X1 = (i32)dt->sw;
